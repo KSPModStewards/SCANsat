@@ -63,10 +63,33 @@ namespace SCANsat.SCAN_Map
 			readonly Dictionary<int, HashSet<int>> tiles = new Dictionary<int, HashSet<int>>();
 			internal readonly object owner;
 
+			// Motion tracking for look-ahead prefetching (smooth panning without stutter)
+			private Vector2d lastCenterLonLat;
+			private double velocityLonDegPerFrame, velocityLatDegPerFrame;
+			internal const int LookAheadFrames = 3;   // Predict this many frames ahead
+
 			internal Window(List<Vector2d> points, object owner)
 			{
 				this.points = points;
 				this.owner = owner;
+			}
+
+			/// <summary>
+			/// Update motion tracking with current view center. Called each frame from mirageWindowFor().
+			/// </summary>
+			internal void UpdateMotion(double currentLon, double currentLat)
+			{
+				// First call or after reset: initialize without computing velocity yet
+				if (lastCenterLonLat.x == 0 && lastCenterLonLat.y == 0)
+				{
+					lastCenterLonLat.Set(currentLon, currentLat);
+					return;
+				}
+
+				// Compute frame-to-frame velocity in degrees per frame
+				velocityLonDegPerFrame = currentLon - lastCenterLonLat.x;
+				velocityLatDegPerFrame = currentLat - lastCenterLonLat.y;
+				lastCenterLonLat.Set(currentLon, currentLat);
 			}
 
 			internal HashSet<int> TilesAt(int level)
@@ -84,8 +107,51 @@ namespace SCANsat.SCAN_Map
 
 				return set;
 			}
-		}
 
+			/// <summary>
+			/// Extended tile set including look-ahead region based on current motion.
+			/// When panning, predicts future view positions and pre-requests tiles ahead of the window
+			/// to eliminate texture loading stutter during smooth camera movement.
+			/// Returns baseTiles unchanged when stationary or below minimum velocity threshold.
+			/// </summary>
+			internal HashSet<int> TilesAtWithLookAhead(int level)
+			{
+				var baseTiles = TilesAt(level);
+
+				// No significant motion: return just the visible tiles (current behavior)
+				const double MinVelocityThreshold = 0.05;   // Degrees per frame threshold
+				if (Math.Abs(velocityLonDegPerFrame) < MinVelocityThreshold && Math.Abs(velocityLatDegPerFrame) < MinVelocityThreshold)
+				{
+					return baseTiles;
+				}
+
+				// Create extended set starting from visible tiles
+				var extended = new HashSet<int>(baseTiles);
+
+				// Predict future position based on velocity × look-ahead frames
+				double futureLon = lastCenterLonLat.x + velocityLonDegPerFrame * LookAheadFrames;
+				double futureLat = lastCenterLonLat.y + velocityLatDegPerFrame * LookAheadFrames;
+
+				// Sample points along predicted path and add surrounding tiles
+				for (int step = 1; step <= LookAheadFrames; step++)
+				{
+					float t = step / (float)LookAheadFrames;
+					double lon = Mathf.Lerp(lastCenterLonLat.x, futureLon, t);
+					double lat = Mathf.Lerp(lastCenterLonLat.y, futureLat, t);
+
+					// Add tiles in a 5×5 grid around this predicted position (0.5° spacing)
+					for (int dx = -2; dx <= 2; dx++)
+					{
+						for (int dy = -2; dy <= 2; dy++)
+						{
+							extended.Add(tileUnder(lon + dx * 0.5, lat + dy * 0.5, level));
+						}
+					}
+				}
+
+				return extended;
+			}
+		}
 		class Layer
 		{
 			internal string name;
@@ -281,13 +347,12 @@ namespace SCANsat.SCAN_Map
 			wholeLevel = Math.Min(needed, wholeBodyLevel(layers));
 			detailLevel = -1;
 			detailTiles = null;
-			if (window != null && needed > WindowBaseLevel && slotsFor(needed) > WindowSlots)
-			{
-				for (int l = needed; l > WindowBaseLevel && (!exact || l == needed); l--)
-				{
-					HashSet<int> tiles = window.TilesAt(l);
-					if (tiles.Count <= WindowSlots)
-					{
+			if (window != null && needed > WindowBaseLevel && slotsFor(needed) > WindowSlots) {
+				for (int l = needed; l > WindowBaseLevel && (!exact || l == needed); l--) {
+					// Use extended tile set with motion-based look-ahead when panning
+					HashSet<int> tiles = window.TilesAtWithLookAhead(l);
+		
+					if (tiles.Count <= WindowSlots) {
 						detailLevel = l;
 						detailTiles = tiles;
 						wholeLevel = WindowBaseLevel;
@@ -296,6 +361,11 @@ namespace SCANsat.SCAN_Map
 				}
 			}
 
+			// Debug: Track LOD level changes for zoom map diagnostics
+			if (window != null && detailLevel >= WindowBaseLevel)
+			{
+				SCANUtil.SCANlog($"[Mirage] Zoom map LOD changed: whole body L{wholeLevel}, detail window L{detailLevel} ({detailTiles.Count} tiles under view)");
+			}
 			return !exact || (detailLevel >= 0 ? detailLevel : wholeLevel) == needed;
 		}
 

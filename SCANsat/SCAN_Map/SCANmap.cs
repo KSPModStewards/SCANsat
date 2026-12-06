@@ -1495,6 +1495,7 @@ namespace SCANsat.SCAN_Map
 			}
 
 			mirageWindow = new SCANmirageAtlas.Window(points, this);
+			mirageWindow.UpdateMotion(centeredLong, centeredLat);
 			return mirageWindow;
 		}
 
