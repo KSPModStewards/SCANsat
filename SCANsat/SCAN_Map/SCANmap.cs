@@ -1070,9 +1070,60 @@ namespace SCANsat.SCAN_Map
 			return passComplete;
 		}
 
+		// A gesture - a right-drag pan, a wheel zoom - moves the view without restarting a pass: every
+		// step marks the view changed and refreshView re-composites the settled state once (the same data
+		// textures at new offsets and scale), so the window tracks the pointer with no sweep animation and
+		// no re-sample. While Mirage tiles stream in for the new view, the pass is held open so the pump
+		// keeps re-compositing as they land; the authoritative pass - a real resetMap - runs once the
+		// gesture settles (SCAN_UI_ZoomMap), re-sampling data modes at the final view.
+		private bool viewDirty;
+		private bool lastCompositeMirageLoading;
+
+		internal bool ViewDirty
+		{
+			get { return viewDirty; }
+		}
+
+		internal void markViewChanged()
+		{
+			viewDirty = true;
+		}
+
+		internal void refreshView()
+		{
+			if (!viewDirty)
+			{
+				return;
+			}
+
+			viewDirty = false;
+
+			// An unfinished pass is already composited every frame by the pump; a gesture over one needs no
+			// extra draw. Nothing rendered at all (no shader, Visual maps off) has nothing to move.
+			if (data == null || !gpuRendered || !passComplete || !willRenderGPU(mType))
+			{
+				return;
+			}
+
+			composite();
+
+			// Tiles of the new view still landing: hold the pass open so getPartialMap keeps re-compositing
+			// until they have - a gesture must not strand the map at the coarse fallback level.
+			if (lastCompositeMirageLoading)
+			{
+				passComplete = false;
+			}
+		}
 		public void resetMap(bool resourceOn, bool setRes = true)
 		{
 			passComplete = false;
+
+			// A gesture's held Mirage detail level ends here: this pass plans afresh at the settled view, so the window
+			// atlas is made - or rebuilt once - for the scale the map has come to rest at.
+			if (mirageWindow != null)
+			{
+				mirageWindow.heldDetailLevel = -1;
+			}
 			gpuRecolorSweep = false;   // a recolour in flight ends here; the decision below is made afresh. Left set, a mode switch mid-sweep re-Blit the new mode from textures never built for it.
 			sweepStart = -1f;
 			rangeRow = -1;
@@ -1326,6 +1377,7 @@ namespace SCANsat.SCAN_Map
 			// Parallax's scaled shader a reload of its textures on every composite of the pass: Parallax
 			// unloads an off-screen body's at once, ~200 ms a frame on Sol's Venus.
 			bool mirage = bindMirage(visualTargetWidth(), false, out bool mirageShaded, out bool mirageLights, out bool mirageLoading);
+			lastCompositeMirageLoading = mirageLoading;   // refreshView holds the pass open while tiles stream in for a moved view
 			if (!mirage && mType == mapType.Visual)
 			{
 				SCANcontroller.controller.getVisualSource(body, visualTargetWidth(), out colorTex, out normalTex, out normalYChannel, out gasRamp, out _);
@@ -1477,25 +1529,36 @@ namespace SCANsat.SCAN_Map
 				mirageWindowFraming[k] = framing[k];
 			}
 
-			if (same)
+			if (!same)
 			{
-				return mirageWindow;
-			}
-
-			List<Vector2d> points = new List<Vector2d>();
-			for (int row = 0; row < mapheight + 7; row += 8)
-			{
-				for (int i = 0; i < mapwidth + 7; i += 8)
+				List<Vector2d> points = new List<Vector2d>();
+				for (int row = 0; row < mapheight + 7; row += 8)
 				{
-					if (pixelLonLat(Math.Min(i, mapwidth - 1), Math.Min(row, mapheight - 1), out double lon, out double lat))
+					for (int i = 0; i < mapwidth + 7; i += 8)
 					{
-						points.Add(new Vector2d(lon, lat));
+						if (pixelLonLat(Math.Min(i, mapwidth - 1), Math.Min(row, mapheight - 1), out double lon, out double lat))
+						{
+							points.Add(new Vector2d(lon, lat));
+						}
 					}
+				}
+
+				// Re-pointed rather than replaced: the window's motion state carries across framings, so a pan's velocity -
+				// and the look-ahead it drives - survives every step of the gesture.
+				if (mirageWindow == null)
+				{
+					mirageWindow = new SCANmirageAtlas.Window(points, this);
+				}
+				else
+				{
+					mirageWindow.UpdatePoints(points);
 				}
 			}
 
-			mirageWindow = new SCANmirageAtlas.Window(points, this);
+			// Every bind asks for the motion state, changed framing or not: a view that has stopped moving reports zero
+			// velocity here and the look-ahead falls back to the tiles under it.
 			mirageWindow.UpdateMotion(centeredLong, centeredLat);
+
 			return mirageWindow;
 		}
 

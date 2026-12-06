@@ -59,14 +59,31 @@ namespace SCANsat.SCAN_Map
 		/// </summary>
 		internal sealed class Window
 		{
-			readonly List<Vector2d> points;
+			List<Vector2d> points;   // re-pointed as the view moves - see UpdatePoints
 			readonly Dictionary<int, HashSet<int>> tiles = new Dictionary<int, HashSet<int>>();
 			internal readonly object owner;
 
-			// Motion tracking for look-ahead prefetching (smooth panning without stutter)
-			private Vector2d lastCenterLonLat;
-			private double velocityLonDegPerFrame, velocityLatDegPerFrame;
-			internal const int LookAheadFrames = 3;   // Predict this many frames ahead
+			// Motion tracking for look-ahead prefetching (smooth panning without stutter). The window outlives the
+			// framings it is re-pointed through - a pan updates its points in place rather than replacing it - so
+			// this state carries from one framing to the next, and the velocity below is per frame of real motion:
+			// which is what makes predicting ahead of a moving view work at all.
+			private double _centerLon, _centerLat;   // the view's centre at the last update
+			private double _velLon, _velLat;         // degrees moved since the previous update
+			private bool _hasCenter;
+			private int _lastMotionFrame = -1;       // UpdateMotion runs once per frame: a composite and a height pass
+										  // can both ask for the window within one frame
+
+			// Predict this many frames ahead
+			internal const int LookAheadFrames = 3;
+
+			// The detail level a gesture's window atlas already holds, while its tiles still fit the slots: plan() prefers
+			// it over re-searching, so panning or wheel-zooming across a level boundary keeps the atlas instead of
+			// disposing and rebuilding it under the view. An authoritative pass clears it (SCANmap's resetMap), which
+			// re-plans at the settled scale. -1: nothing held.
+			internal int heldDetailLevel = -1;
+
+			// The LOD a window last logged, so plan() says a change once rather than per bind: a pan binds every frame.
+			internal int loggedWholeLevel = -1, loggedDetailLevel = -2;
 
 			internal Window(List<Vector2d> points, object owner)
 			{
@@ -74,22 +91,43 @@ namespace SCANsat.SCAN_Map
 				this.owner = owner;
 			}
 
+			// A moved view re-points the window at its new ground. The tiles under it are worked out from these points, so
+			// their per-level cache goes with them; the motion state stays - that is what lets a pan's velocity carry
+			// across framings.
+			internal void UpdatePoints(List<Vector2d> newPoints)
+			{
+				points = newPoints;
+				tiles.Clear();
+			}
+
 			/// <summary>
-			/// Update motion tracking with current view center. Called each frame from mirageWindowFor().
+			// Record the view's centre and how far it has moved since the last update, for look-ahead prefetching. Called
+			// from mirageWindowFor() on every bind - changed framing or not - so a view that has stopped moving reports zero
+			// velocity here and the look-ahead falls back to the tiles under it.
 			/// </summary>
 			internal void UpdateMotion(double currentLon, double currentLat)
 			{
-				// First call or after reset: initialize without computing velocity yet
-				if (lastCenterLonLat.x == 0 && lastCenterLonLat.y == 0)
+				if (Time.frameCount == _lastMotionFrame)
 				{
-					lastCenterLonLat.Set(currentLon, currentLat);
-					return;
+					return;   // this frame's motion is already recorded by another pass of the same map
 				}
 
-				// Compute frame-to-frame velocity in degrees per frame
-				velocityLonDegPerFrame = currentLon - lastCenterLonLat.x;
-				velocityLatDegPerFrame = currentLat - lastCenterLonLat.y;
-				lastCenterLonLat.Set(currentLon, currentLat);
+				_lastMotionFrame = Time.frameCount;
+
+				if (_hasCenter)
+				{
+					// Wrapped: a view crossing the seam moves a few degrees, not ~360
+					_velLon = SCANUtil.fixLonShift(currentLon - _centerLon);
+					_velLat = currentLat - _centerLat;
+				}
+				else
+				{
+					_hasCenter = true;
+					_velLon = _velLat = 0;
+				}
+
+				_centerLon = currentLon;
+				_centerLat = currentLat;
 			}
 
 			internal HashSet<int> TilesAt(int level)
@@ -109,42 +147,48 @@ namespace SCANsat.SCAN_Map
 			}
 
 			/// <summary>
-			/// Extended tile set including look-ahead region based on current motion.
-			/// When panning, predicts future view positions and pre-requests tiles ahead of the window
-			/// to eliminate texture loading stutter during smooth camera movement.
-			/// Returns baseTiles unchanged when stationary or below minimum velocity threshold.
+			// The tiles under the view plus a band along where it is heading: while the centre moves, the tiles around points
+			// between here and there are wanted too, so they stream in before the view reaches them - a pan draws from loaded
+			// tiles instead of waiting on reads. Stationary (or below the threshold), the base set unchanged is returned. The
+			// level choice never consults this: plan() picks levels by TilesAt's count, so look-ahead can only fill spare
+			// slots, never flip LOD - flipping mid-gesture would dispose and rebuild the window atlas under the view.
 			/// </summary>
 			internal HashSet<int> TilesAtWithLookAhead(int level)
 			{
-				var baseTiles = TilesAt(level);
+				HashSet<int> baseTiles = TilesAt(level);
 
-				// No significant motion: return just the visible tiles (current behavior)
-				const double MinVelocityThreshold = 0.05;   // Degrees per frame threshold
-				if (Math.Abs(velocityLonDegPerFrame) < MinVelocityThreshold && Math.Abs(velocityLatDegPerFrame) < MinVelocityThreshold)
+				double speed = Math.Max(Math.Abs(_velLon), Math.Abs(_velLat));
+
+				const double MinVelocityThreshold = 0.05;   // degrees per update: below this, no motion to predict
+				if (speed < MinVelocityThreshold)
 				{
 					return baseTiles;
 				}
 
-				// Create extended set starting from visible tiles
+				int n = 1 << level;
+				double tileDeg = 90.0 / n;               // a face spans 90 degrees in n tiles
+				double reachLon = _velLon * LookAheadFrames, reachLat = _velLat * LookAheadFrames;
+				double reach = Math.Max(Math.Abs(reachLon), Math.Abs(reachLat));
+
+				// A sample every half-tile of travel, at most 12: dense enough that no tile between here and there falls outside
+				// the band drawn around them.
+				int steps = Mathf.Clamp((int)Math.Ceiling(reach / (tileDeg * 0.5)), 3, 12);
+
 				var extended = new HashSet<int>(baseTiles);
 
-				// Predict future position based on velocity × look-ahead frames
-				double futureLon = lastCenterLonLat.x + velocityLonDegPerFrame * LookAheadFrames;
-				double futureLat = lastCenterLonLat.y + velocityLatDegPerFrame * LookAheadFrames;
-
-				// Sample points along predicted path and add surrounding tiles
-				for (int step = 1; step <= LookAheadFrames; step++)
+				for (int step = 1; step <= steps; step++)
 				{
-					float t = step / (float)LookAheadFrames;
-					double lon = Mathf.Lerp(lastCenterLonLat.x, futureLon, t);
-					double lat = Mathf.Lerp(lastCenterLonLat.y, futureLat, t);
+					double t = step / (double)steps;
+					double lon = _centerLon + reachLon * t;   // tileUnder is periodic in lon: no wrap needed
+					double lat = Mathf.Clamp((float)(_centerLat + reachLat * t), -89.5f, 89.5f);
 
-					// Add tiles in a 5×5 grid around this predicted position (0.5° spacing)
-					for (int dx = -2; dx <= 2; dx++)
+					// A +-1-tile patch around each sample: with samples half a tile apart the patches overlap into one continuous
+					// band ahead of the view.
+					for (int dx = -1; dx <= 1; dx++)
 					{
-						for (int dy = -2; dy <= 2; dy++)
+						for (int dy = -1; dy <= 1; dy++)
 						{
-							extended.Add(tileUnder(lon + dx * 0.5, lat + dy * 0.5, level));
+							extended.Add(tileUnder(lon + dx * tileDeg, lat + dy * tileDeg, level));
 						}
 					}
 				}
@@ -152,6 +196,7 @@ namespace SCANsat.SCAN_Map
 				return extended;
 			}
 		}
+
 		class Layer
 		{
 			internal string name;
@@ -209,6 +254,7 @@ namespace SCANsat.SCAN_Map
 		int wantedStamp;
 		int unplaced;   // tiles of the window with no slot yet: every slot was still reading
 		int jobsQueued, jobsDone;
+		float lastWindowLogTime = -1f;   // require()'s window line is throttled to one a second: a pan re-binds every frame
 
 		Texture2D indirection;
 		Color32[] indirectionPixels;
@@ -347,25 +393,68 @@ namespace SCANsat.SCAN_Map
 			wholeLevel = Math.Min(needed, wholeBodyLevel(layers));
 			detailLevel = -1;
 			detailTiles = null;
-			if (window != null && needed > WindowBaseLevel && slotsFor(needed) > WindowSlots) {
-				for (int l = needed; l > WindowBaseLevel && (!exact || l == needed); l--) {
-					// Use extended tile set with motion-based look-ahead when panning
-					HashSet<int> tiles = window.TilesAtWithLookAhead(l);
-		
-					if (tiles.Count <= WindowSlots) {
-						detailLevel = l;
-						detailTiles = tiles;
+
+			if (window != null && needed > WindowBaseLevel && slotsFor(needed) > WindowSlots)
+			{
+				// A gesture keeps the level its window atlas already holds while that level's tiles still fit: re-searching
+				// every bind would flip levels as the wheel crosses a boundary, and each flip disposes and rebuilds the atlas
+				// under the view - reads all over again, a visible hitch. An authoritative pass (SCANmap.resetMap) clears the
+				// hold, so the settled scale plans afresh. The height pass is exact and never holds: it must read the one level
+				// the CPU samples.
+				if (!exact && window.heldDetailLevel > WindowBaseLevel)
+				{
+					HashSet<int> held = window.TilesAt(window.heldDetailLevel);
+
+					if (held.Count <= WindowSlots)
+					{
+						detailLevel = window.heldDetailLevel;
+						detailTiles = held;
 						wholeLevel = WindowBaseLevel;
-						break;
+					}
+				}
+
+				if (detailLevel < 0)
+				{
+					for (int l = needed; l > WindowBaseLevel && (!exact || l == needed); l--)
+					{
+						// The level is chosen by the tiles under the view alone: motion-based look-ahead fills spare slots with
+						// what is coming, and must not change which level the atlas is made at.
+						HashSet<int> tiles = window.TilesAt(l);
+
+						if (tiles.Count <= WindowSlots)
+						{
+							detailLevel = l;
+							detailTiles = tiles;
+							wholeLevel = WindowBaseLevel;
+							break;
+						}
 					}
 				}
 			}
 
-			// Debug: Track LOD level changes for zoom map diagnostics
-			if (window != null && detailLevel >= WindowBaseLevel)
+			if (window != null && detailLevel > WindowBaseLevel)
 			{
-				SCANUtil.SCANlog($"[Mirage] Zoom map LOD changed: whole body L{wholeLevel}, detail window L{detailLevel} ({detailTiles.Count} tiles under view)");
+				// The chosen level's tiles, plus the band along where a moving view is heading: the extension fills spare
+				// slots with what is coming, so a pan draws from loaded tiles instead of waiting on reads. It never reaches
+				// the level choice above - that is made by the tiles under the view alone - and the height pass (exact) keeps
+				// the base set: its unplaced extras would hold the build open for tiles it must not need yet.
+				if (!exact)
+				{
+					detailTiles = window.TilesAtWithLookAhead(detailLevel);
+				}
+
+				window.heldDetailLevel = detailLevel;
+
+				// A LOD change said once, not per bind: a pan or wheel zoom binds every frame.
+				if (wholeLevel != window.loggedWholeLevel || detailLevel != window.loggedDetailLevel)
+				{
+					window.loggedWholeLevel = wholeLevel;
+					window.loggedDetailLevel = detailLevel;
+
+					SCANUtil.SCANlog($"[Mirage] Zoom map LOD: whole body L{wholeLevel}, detail window L{detailLevel} ({detailTiles.Count} tiles wanted)");
+				}
 			}
+
 			return !exact || (detailLevel >= 0 ? detailLevel : wholeLevel) == needed;
 		}
 
@@ -897,8 +986,17 @@ namespace SCANsat.SCAN_Map
 				return;
 			}
 
-			SCANUtil.SCANlog("[{0}] Mirage {5} window at level {1}: {2} tiles, {3} to read{4}", body.name, level, tiles.Count, placed,
-				placed < missing.Count ? string.Format(", {0} without a slot", missing.Count - placed) : "", heights ? "heights" : "Visual");
+			// One line a second at most, the first bind of a window saying all: a pan re-binds every frame with tiles
+			// streaming in, and logging each bind would stutter the very gesture it describes.
+			float now = Time.realtimeSinceStartup;
+
+			if (now - lastWindowLogTime >= 1f)
+			{
+				lastWindowLogTime = now;
+
+				SCANUtil.SCANlog("[{0}] Mirage {5} window at level {1}: {2} tiles, {3} to read{4}", body.name, level, tiles.Count, placed,
+					placed < missing.Count ? string.Format(", {0} without a slot", missing.Count - placed) : "", heights ? "heights" : "Visual");
+			}
 		}
 
 		// An empty slot, else the least recently wanted landed one this window does not want

@@ -21,7 +21,7 @@ using UnityEngine.EventSystems;
 
 namespace SCANsat.Unity.Unity
 {
-	public class SCAN_ZoomMap : CanvasFader, IDragHandler, IBeginDragHandler, IEndDragHandler, IPointerDownHandler
+	public class SCAN_ZoomMap : CanvasFader, IDragHandler, IBeginDragHandler, IEndDragHandler, IPointerDownHandler, IScrollHandler
 	{
 		[SerializeField]
 		private float m_MaxWidth = 520;
@@ -143,6 +143,13 @@ namespace SCANsat.Unity.Unity
 		private const float refreshTimeTwo = 4f;
 
 		private bool tooltipOn;
+		private bool mapPanning;          // a right-drag over the map is panning it, not moving the window
+		private bool suppressMapClick;    // the pointer-up that ends such a drag must not also zoom
+		private float suppressMapClickAt; // when that suppression was set - stale ones expire so a later click survives
+		private bool pollPanning;         // right-button map pan driven from raw input (see PollMapInput)
+		private Vector2 pollPressPos;     // where that gesture began, for the drag-vs-click threshold
+		private int lastWheelZoomFrame = int.MinValue;   // ugui scroll and polled wheel must not both zoom once per notch
+		private bool wasInteracting;      // last frame's gesture state, for the readout refresh at its end
 		private SCAN_Tooltip _tooltip;
 
 		private SCAN_DropDown dropDown;
@@ -188,8 +195,26 @@ namespace SCANsat.Unity.Unity
 				}
 			}
 
+			PollMapInput();
+
+			if (suppressMapClick && Time.time - suppressMapClickAt > 0.25f)
+			{
+				suppressMapClick = false;   // no click followed the drag that set it; do not eat the next one
+			}
+
 			zoomInterface.Update();
 
+			// A pan or zoom gesture just began or ended: refresh the readouts at the change - during the
+			// gesture itself OnDrag and OnScroll keep them current.
+			if (wasInteracting != zoomInterface.Interacting)
+			{
+				wasInteracting = zoomInterface.Interacting;
+
+				if (!wasInteracting)
+				{
+					ResetText();
+				}
+			}
 			if (vesselLabel != null)
 			{
 				Vector2 pos = zoomInterface.VesselPosition();
@@ -1265,6 +1290,13 @@ namespace SCANsat.Unity.Unity
 				return;
 			}
 
+			if (suppressMapClick && Time.time - suppressMapClickAt < 0.25f)
+			{
+				suppressMapClick = false;   // the pointer-up that ends a pan drag is not a zoom click
+
+				return;
+			}
+
 			OnPointerDown((PointerEventData)eventData);
 
 			Vector2 pos;
@@ -1313,6 +1345,25 @@ namespace SCANsat.Unity.Unity
 
 			mouseStart = eventData.position;
 			windowStart = rect.position;
+			mapPanning = false;
+			suppressMapClick = false;
+
+			// Right-drag over the map pans it: the ground point under the cursor is grabbed and pinned to
+			// the pointer. Any other drag - or a right-drag off the map itself - still moves the window.
+			if (eventData.button == PointerEventData.InputButton.Right && !waypointSelecting && m_ZoomImage != null && zoomInterface != null)
+			{
+				Camera cam = zoomInterface.MainCanvas != null ? zoomInterface.MainCanvas.worldCamera : null;
+				Vector2 local;
+
+				if (RectTransformUtility.RectangleContainsScreenPoint(m_ZoomImage.rectTransform, eventData.position, cam)
+					&& RectTransformUtility.ScreenPointToLocalPointInRectangle(m_ZoomImage.rectTransform, eventData.position, cam, out local))
+				{
+					EnsureMapUnlocked();
+
+					mapPanning = true;
+					zoomInterface.PanStart(local);
+				}
+			}
 		}
 
 		public void OnDrag(PointerEventData eventData)
@@ -1322,6 +1373,28 @@ namespace SCANsat.Unity.Unity
 				return;
 			}
 
+			if (mapPanning && zoomInterface != null)
+			{
+				Camera cam = zoomInterface.MainCanvas != null ? zoomInterface.MainCanvas.worldCamera : null;
+				Vector2 local;
+
+				if (RectTransformUtility.ScreenPointToLocalPointInRectangle(m_ZoomImage.rectTransform, eventData.position, cam, out local))
+				{
+					zoomInterface.PanMove(local);
+
+					// Past a few pixels this is a drag, not the click that follows it: the map's own click
+					// handler must not also zoom.
+					if (!suppressMapClick && (eventData.position - mouseStart).sqrMagnitude > 25f)
+					{
+						suppressMapClick = true;
+						suppressMapClickAt = Time.time;
+					}
+
+					ResetText();
+				}
+
+				return;
+			}
 			rect.position = windowStart + (Vector3)(eventData.position - mouseStart);
 
 			if (zoomInterface == null)
@@ -1339,6 +1412,14 @@ namespace SCANsat.Unity.Unity
 				return;
 			}
 
+			if (mapPanning)
+			{
+				mapPanning = false;
+				zoomInterface.EndPan();
+				ResetText();
+
+				return;   // the window did not move with this drag; its position stands
+			}
 			zoomInterface.Position = new Vector2(rect.anchoredPosition.x, rect.anchoredPosition.y);
 		}
 
@@ -1433,6 +1514,159 @@ namespace SCANsat.Unity.Unity
 			UpdateMapData(true);
 		}
 
+		public void OnScroll(PointerEventData eventData)
+		{
+			if (zoomInterface == null || waypointSelecting || dropDown != null || m_ZoomImage == null || !(eventData is PointerEventData))
+			{
+				return;
+			}
+
+			float delta = ((PointerEventData)eventData).scrollDelta.y;
+
+			if (Mathf.Approximately(delta, 0f))
+			{
+				return;
+			}
+
+			TryWheelZoom(delta);
+		}
+
+		// Wheel zoom over the map image, anchored at the cursor. Both this frame's ugui scroll dispatch and the polled
+		// wheel in PollMapInput funnel through here; the frame stamp keeps one notch from being applied twice.
+		private void TryWheelZoom(float delta)
+		{
+			if (Time.frameCount == lastWheelZoomFrame || zoomInterface == null || m_ZoomImage == null)
+			{
+				return;
+			}
+
+			// Only over the map itself: a wheel elsewhere in the window leaves the controls alone.
+			Camera cam = zoomInterface.MainCanvas != null ? zoomInterface.MainCanvas.worldCamera : null;
+			Vector3 mouse = Input.mousePosition;
+
+			if (!RectTransformUtility.RectangleContainsScreenPoint(m_ZoomImage.rectTransform, mouse, cam))
+			{
+				return;
+			}
+
+			lastWheelZoomFrame = Time.frameCount;
+
+			EnsureMapUnlocked();
+
+			Vector2 local;
+
+			if (RectTransformUtility.ScreenPointToLocalPointInRectangle(m_ZoomImage.rectTransform, mouse, cam, out local))
+			{
+				// Proportional to the wheel - a notch mouse steps 1, a smooth-scroll wheel fractions - and
+				// anchored at the cursor; the logic layer settles with one authoritative pass when it quiets.
+				zoomInterface.ZoomAt(Mathf.Pow(1.25f, Mathf.Clamp(delta, -4f, 4f)), local);
+
+				ResetText();
+			}
+		}
+
+		// KSP's patched EventTrigger - the one this prefab wires for map clicks and legend hovers - also implements the
+		// drag and scroll interfaces, so a pointer drag or wheel over the map is consumed by it before those events can
+		// bubble up to this window. Right-drag panning and wheel zooming are therefore driven from raw input while the
+		// pointer is over the map image; clicks still arrive through the prefab's own wiring (OnClickMap), whose suppress
+		// flag keeps a pan gesture's trailing pointer-up from snapping or zooming the map afterwards. Nothing here is
+		// forwarded to anything below: the window's graphics take the raycast first, and the polled gestures only ever
+		// move this map.
+		private void PollMapInput()
+		{
+			if (zoomInterface == null || m_ZoomImage == null)
+			{
+				return;
+			}
+
+			Camera cam = zoomInterface.MainCanvas != null ? zoomInterface.MainCanvas.worldCamera : null;
+			Vector3 mouse = Input.mousePosition;
+
+			bool overMap = RectTransformUtility.RectangleContainsScreenPoint(m_ZoomImage.rectTransform, mouse, cam);
+
+			if (overMap && !waypointSelecting && dropDown == null)
+			{
+				float wheel = Input.mouseScrollDelta.y;
+
+				if (!Mathf.Approximately(wheel, 0f))
+				{
+					TryWheelZoom(wheel);
+				}
+			}
+
+			if (Input.GetMouseButtonDown(1))
+			{
+				pollPressPos = mouse;
+				suppressMapClick = false;   // a fresh gesture starts from a clean slate
+
+				if (overMap && !waypointSelecting)
+				{
+					Vector2 local;
+
+					if (RectTransformUtility.ScreenPointToLocalPointInRectangle(m_ZoomImage.rectTransform, mouse, cam, out local))
+					{
+						EnsureMapUnlocked();
+
+						zoomInterface.PanStart(local);
+
+						pollPanning = true;
+					}
+				}
+			}
+
+			if (!pollPanning)
+			{
+				return;
+			}
+
+			if (!Input.GetMouseButton(1))
+			{
+				EndPanGesture();
+
+				return;
+			}
+
+			Vector2 pos;
+
+			if (RectTransformUtility.ScreenPointToLocalPointInRectangle(m_ZoomImage.rectTransform, mouse, cam, out pos))
+			{
+				zoomInterface.PanMove(pos);
+
+				// Past a few pixels this is a drag, not the click that follows it: the map's own click handler must
+				// not also snap or zoom.
+				if (!suppressMapClick && ((Vector2)mouse - pollPressPos).sqrMagnitude > 25f)
+				{
+					suppressMapClick = true;
+					suppressMapClickAt = Time.time;
+				}
+
+				ResetText();
+			}
+		}
+
+		private void EndPanGesture()
+		{
+			pollPanning = false;
+
+			if (zoomInterface != null)
+			{
+				zoomInterface.EndPan();
+			}
+
+			suppressMapClickAt = Time.time;   // bound how long the trailing click stays suppressed
+
+			ResetText();
+		}
+
+		// A pan or a wheel zoom is a deliberate move away from the vessel: release the lock first so
+		// follow-mode does not fight it, with the same sprite and toolbar bookkeeping LockVessel does.
+		private void EnsureMapUnlocked()
+		{
+			if (zoomInterface != null && zoomInterface.VesselLock)
+			{
+				LockVessel();
+			}
+		}
 		public void OnPointerDown(PointerEventData eventData)
 		{
 			transform.SetAsLastSibling();

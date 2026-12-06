@@ -137,6 +137,23 @@ namespace SCANsat.Unity.Interfaces
 
 		void ClickMap(int button, Vector2 pos);
 
+		// Right-drag pan: the ground point under anchorLocal at PanStart stays pinned to it while the
+		// pointer moves (positions are local points of the map image, as ClickMap's). EndPan schedules the
+		// authoritative rebuild once the gesture has been quiet.
+
+		void PanStart(Vector2 anchorLocal);
+
+		void PanMove(Vector2 currentLocal);
+
+		void EndPan();
+
+		// Multiplicative zoom keeping the world point under anchorLocal fixed; factor > 1 zooms in.
+
+		void ZoomAt(float factor, Vector2 anchorLocal);
+
+		// True while a pan or zoom gesture is in flight or settling.
+
+		bool Interacting { get; }
 		SimpleLabelInfo OrbitInfo(int index);
 
 		MapLabelInfo OrbitIconInfo(string id);

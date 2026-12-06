@@ -645,6 +645,20 @@ namespace SCANsat.SCAN_Unity
 				uiElement.SetLegends(LegendToggle);   // the palette range and the biome list come from the finished pass
 			}
 
+			// A pan/zoom gesture moved the view without a pass restart: re-composite it now so the window
+			// tracks the pointer at once. Once the gesture has been quiet for a moment, one authoritative
+			// resetMap runs at the settled view - data modes re-sample there and the palette range refits.
+			if (spotmap.ViewDirty)
+			{
+				spotmap.refreshView();
+			}
+
+			if (_settleTime > 0f && Time.realtimeSinceStartup >= _settleTime)
+			{
+				_settleTime = 0f;
+
+				resetMap(spotmap.CenteredLat, spotmap.CenteredLong, true);
+			}
 			spotmap.HoldAutoRange = VesselLock && HighLogic.LoadedSceneIsFlight;
 			if (VesselLock && !rebuilding && HighLogic.LoadedSceneIsFlight)
 			{
@@ -2386,6 +2400,106 @@ namespace SCANsat.SCAN_Unity
 			}
 		}
 
+		// Right-drag pan and wheel zoom: both pin one ground point to one screen pixel while the view moves,
+		// which SCANmap's offsets-linear-in-projected-centre property turns into a short feedback problem -
+		// steerCenterTo walks the centre onto it. A gesture only re-composites (markViewChanged); once it has
+		// been quiet for settleDelay, Update runs one authoritative resetMap at the settled view.
+		private bool _panning;
+		private float _settleTime;
+		private const float settleDelay = 0.3f;
+		private Vector2d grabTarget;
+
+		public bool Interacting
+		{
+			get { return _panning || _settleTime > 0f; }
+		}
+
+		public void PanStart(Vector2 anchorLocal)
+		{
+			if (spotmap == null || !_isVisible)
+			{
+				return;
+			}
+
+			grabTarget = MousePosition(anchorLocal);   // the ground point under the cursor at the grab
+			_panning = true;
+		}
+
+		public void PanMove(Vector2 currentLocal)
+		{
+			if (!_panning || spotmap == null)
+			{
+				return;
+			}
+
+			steerCenterTo(grabTarget, currentLocal);
+			spotmap.markViewChanged();
+		}
+
+		public void EndPan()
+		{
+			if (!_panning)
+			{
+				return;
+			}
+
+			_panning = false;
+			_settleTime = Time.realtimeSinceStartup + settleDelay;
+		}
+
+		public void ZoomAt(float factor, Vector2 anchorLocal)
+		{
+			if (spotmap == null || !_isVisible)
+			{
+				return;
+			}
+
+			float newScale = Mathf.Clamp((float)(spotmap.MapScale * factor), minZoom, maxZoom);
+
+			if (Math.Abs(newScale - spotmap.MapScale) < 1e-6f)
+			{
+				return;
+			}
+
+			Vector2d anchorWorld = MousePosition(anchorLocal);   // the point that must stay under the cursor
+
+			spotmap.MapScale = newScale;
+			spotmap.centerAround(spotmap.CenteredLong, spotmap.CenteredLat);   // offsets for the new scale at the same centre
+
+			steerCenterTo(anchorWorld, anchorLocal);
+			spotmap.markViewChanged();
+
+			_settleTime = Time.realtimeSinceStartup + settleDelay;   // one authoritative pass once the wheel goes quiet
+		}
+
+		// Walks the map's centre so that MousePosition(anchorLocal) converges on target. A step is capped and
+		// the latitude held inside the poles, so a fast flick across the limb follows without teleporting or
+		// wrapping the view over the top of the body; past the limb unproject's sentinel ends the steer.
+		private void steerCenterTo(Vector2d target, Vector2 anchorLocal)
+		{
+			for (int i = 0; i < 4; i++)
+			{
+				Vector2d cur = MousePosition(anchorLocal);
+
+				if (cur.x >= 300 || cur.y >= 300)
+				{
+					return;
+				}
+
+				double dLon = SCANUtil.fixLonShift(target.x - cur.x);
+				double dLat = target.y - cur.y;
+
+				if (Math.Abs(dLon) < 1e-4 && Math.Abs(dLat) < 1e-4)
+				{
+					return;
+				}
+
+				dLon = Mathf.Clamp((float)dLon, -20f, 20f);
+				dLat = Mathf.Clamp((float)dLat, -20f, 20f);
+
+				spotmap.centerAround(SCANUtil.fixLonShift(spotmap.CenteredLong + dLon), Mathf.Clamp((float)(spotmap.CenteredLat + dLat), -89.5f, 89.5f));
+			}
+		}
 		public void SetWaypoint(string id, Vector2 pos)
 		{
 			if (string.IsNullOrEmpty(id))
