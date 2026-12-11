@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+* Pan / Zoom control in Zoom map with right click / scroll respectively. Still buggy, and requires updating to actually use altimetry fields and such.
+
+## 22.1 - 2026/10/12
+
 * Mirage support (ballisticfox's terrain and virtual-texture mod for Sol). Mirage is optional: SCANsat looks for it at runtime, and without it every body is mapped as before. If a Mirage update changes what SCANsat calls, SCANsat logs an error and falls back to the body's other sources
 * Altimetry and Slope work on Mirage bodies, which drew blank before (their PQS reports a flat height range). Heights come straight from Mirage's height tiles at the level that matches the map's pixel size, so they match the rendered terrain, and maps drawn under time warp are no coarser than at 1x. The terrain colour range defaults to the body's range from its coarsest tiles
 * Visual maps of Mirage bodies are drawn on the GPU from Mirage's colour tiles, shaded by its normal tiles. The tiles are read on a worker thread; the coarsest level stands in until they land. That includes Jupiter and Saturn, which have Mirage colour tiles but no Mirage terrain: they were drawn in green stripes, from a texture of Mirage's gas giant shader that is not their colour. Their maps show the cloud bands as Mirage stores them; in game Mirage turns each band at its own speed
