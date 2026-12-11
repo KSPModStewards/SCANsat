@@ -15,7 +15,6 @@
 using Contracts;
 using FinePrint.Contracts;
 using FinePrint.Contracts.Parameters;
-using KSPTextureLoader;
 using SCANsat.SCAN_Data;
 using SCANsat.SCAN_Map;
 using SCANsat.SCAN_Platform.Extensions.ConfigNodes;
@@ -35,372 +34,6 @@ using palette = SCANsat.SCAN_UI.UI_Framework.SCANcolorUtil;
 
 namespace SCANsat
 {
-	/// <summary>
-	/// Per-body Visual-map texture sources. Reads the body's SCANSAT_BODY_TEXTURES node (if any) into
-	/// resolved absolute paths and loads the colour/normal maps to the GPU one mip level at a time -
-	/// the smallest mip that still covers the widest map asking for it - through KSPTextureLoader's
-	/// owned-texture API. Nothing is decompressed on the CPU and nothing is kept in RAM.
-	/// </summary>
-	public class SCANtextures
-	{
-		public CelestialBody body;
-
-		/* Resolved absolute paths from a SCANSAT_BODY_TEXTURES node; null when not declared */
-		public string heightMapPath = null;
-		public string normalMapPath = null;
-		public string colorMapPath = null;
-
-		/* GPU textures loaded from the cfg, one mip each */
-		private SCANddsHeader colorHeader;
-		private SCANddsHeader normalHeader;
-		private Texture colorTex;    // the loader's Texture2D, or a RenderTexture holding a downscale of a mip-less file
-		private Texture normalTex;
-		private int colorMip = -1;
-		private int normalMip = -1;
-		private bool colorFailed;    // header or loader rejected the file: logged once, not retried
-		private bool normalFailed;
-
-		private static HashSet<string> configuredBodies;
-		private static readonly HashSet<string> failedColorBodies = new HashSet<string>();
-
-		public bool HasConfig
-		{
-			get { return colorMapPath != null || normalMapPath != null || heightMapPath != null; }
-		}
-
-		public Texture ColorTexture
-		{
-			get { return colorTex; }
-		}
-
-		public Texture NormalTexture
-		{
-			get { return normalTex; }
-		}
-
-		/// <summary>The declared colorMap will not load: the cfg cannot serve this body's Visual map.</summary>
-		public bool ColorFailed
-		{
-			get { return colorFailed; }
-		}
-
-		/// <summary>Which normal-map channel carries Y for the shader: 1 = green (DXT5nm, BC5), 0 = blue.</summary>
-		public int NormalYChannel
-		{
-			get { return normalHeader == null ? 0 : NormalYChannelFor((TextureFormat)(int)normalHeader.Format); }
-		}
-
-		public static int NormalYChannelFor(TextureFormat format)
-		{
-			switch (format)
-			{
-				case TextureFormat.DXT5:   // DXT5nm: X in alpha, Y in green
-				case TextureFormat.BC5:    // X in red, Y in green
-					return 1;
-				default:
-					return 0;              // uncompressed RGB normals: KSP keeps Y in blue
-			}
-		}
-
-		/// <summary>True when a SCANSAT_BODY_TEXTURES node declares a colorMap for the body (cached from GameDatabase).</summary>
-		/// Declarative only - whether the file actually loads is another matter, so the OnDemand paths
-		/// ask UseConfigFor, not this.
-		public static bool HasConfigFor(CelestialBody b)
-		{
-			if (b == null)
-			{
-				return false;
-			}
-
-			if (configuredBodies == null)
-			{
-				configuredBodies = new HashSet<string>();
-
-				ConfigNode[] nodes = GameDatabase.Instance.GetConfigNodes("SCANSAT_BODY_TEXTURES");
-
-				for (int i = 0; i < nodes.Length; i++)
-				{
-					string name = nodes[i].GetValue("name");
-
-					if (!string.IsNullOrEmpty(name) && nodes[i].HasValue("colorMap"))
-					{
-						configuredBodies.Add(name);
-					}
-				}
-			}
-
-			return configuredBodies.Contains(b.name);
-		}
-
-		/// <summary>
-		/// True while the cfg really is this body's Visual source: a node declares a colorMap and that
-		/// file has not failed to load. Only then can Kopernicus OnDemand be left alone - once the
-		/// declared colour map is unusable the body needs its own ScaledSpace textures like any other.
-		/// Static, so it still answers after the body's SCANtextures handler has been released.
-		/// </summary>
-		public static bool UseConfigFor(CelestialBody b)
-		{
-			return HasConfigFor(b) && !failedColorBodies.Contains(b.name);
-		}
-
-		/// <summary>Records a failed colorMap; true the first time, so the caller logs once per session.</summary>
-		public static bool MarkColorFailed(CelestialBody b)
-		{
-			return b != null && failedColorBodies.Add(b.name);
-		}
-
-		public SCANtextures(CelestialBody b)
-		{
-			body = b;
-
-			ConfigNode[] visualOverrides = GameDatabase.Instance.GetConfigNodes("SCANSAT_BODY_TEXTURES");
-
-			for (int i = 0; i < visualOverrides.Length; i++)
-			{
-				ConfigNode node = visualOverrides[i];
-				if (node.HasValue("name"))
-				{
-					string bodyName = node.GetValue("name");
-					if (bodyName == b.name)
-					{
-						GetTexturePathsFromConfig(node);
-						break;
-					}
-				}
-			}
-
-			SCANUtil.SCANlog(TextureState());
-		}
-
-		public void GetTexturePathsFromConfig(ConfigNode node)
-		{
-			string bodyName = node.GetValue("name");
-			if (bodyName == body.name)
-			{
-				// Allow cfg definitions for custom planet packs: all paths relative to GameData.
-				string gameDataFolder = System.IO.Directory.GetParent(KSPUtil.ApplicationRootPath).FullName + "/GameData/";
-
-				heightMapPath = resolve(gameDataFolder, node.GetValue("heightMap"));
-				normalMapPath = resolve(gameDataFolder, node.GetValue("normalMap"));
-				colorMapPath = resolve(gameDataFolder, node.GetValue("colorMap"));
-			}
-		}
-
-		private static string resolve(string baseFolder, string cfgPath)
-		{
-			if (string.IsNullOrEmpty(cfgPath))
-			{
-				return null;
-			}
-
-			return (baseFolder + cfgPath).Replace("\\", "/");
-		}
-
-		/// <summary>
-		/// Load, or upgrade to, the mip that covers targetWidth pixels across 360 degrees of longitude.
-		/// Only ever grows: a zoom map that zoomed in keeps the larger mip until the body is released.
-		/// Blocks on the load - mip 3 of a 16K DXT5 map is 2 MiB, the base mip of one is 128 MiB.
-		/// </summary>
-		public bool EnsureLoaded(int targetWidth)
-		{
-			// A RenderTexture downscale loses its contents on a graphics device reset; rebuild it then.
-			if (colorTex is RenderTexture crt && !crt.IsCreated())
-			{
-				destroyTexture(colorTex);
-				colorTex = null;
-				colorMip = -1;
-			}
-
-			if (normalTex is RenderTexture nrt && !nrt.IsCreated())
-			{
-				destroyTexture(normalTex);
-				normalTex = null;
-				normalMip = -1;
-			}
-
-			if (colorMapPath != null && !colorFailed)
-			{
-				loadMip(colorMapPath, "colorMap", false, targetWidth, ref colorHeader, ref colorTex, ref colorMip, ref colorFailed);
-			}
-
-			if (normalMapPath != null && !normalFailed)
-			{
-				loadMip(normalMapPath, "normalMap", true, targetWidth, ref normalHeader, ref normalTex, ref normalMip, ref normalFailed);
-			}
-
-			return colorTex != null;
-		}
-
-		/// <summary>Ceiling on a single resident source texture, compressed or not.</summary>
-		private const long TextureBudget = 32L * 1048576;
-
-		/// <summary>
-		/// Size of the GPU downscale kept in place of the base level of a file with no mip chain: about
-		/// two texels per map pixel, as the mip pick, never wider than the source and never over the same
-		/// 32 MiB budget. False when the file has a mip chain, or when the downscale would not be clearly
-		/// smaller than the base level and so is not worth the blit.
-		/// </summary>
-		private static bool downscaleSize(SCANddsHeader header, int targetWidth, out int w, out int h)
-		{
-			w = 0;
-			h = 0;
-
-			if (header.MipCount != 1)
-			{
-				return false;
-			}
-
-			w = Mathf.Min(header.Width, Mathf.NextPowerOfTwo(Mathf.Max(1, targetWidth) * 2));
-			h = Mathf.Max(1, (int)((long)w * header.Height / header.Width));
-
-			// ARGB32, so the budget bites sooner than on a compressed mip: 4096x2048 is exactly 32 MiB.
-			while (w > 1 && (long)w * h * 4 > TextureBudget)
-			{
-				w >>= 1;
-				h = Mathf.Max(1, (int)((long)w * header.Height / header.Width));
-			}
-
-			return (long)w * h * 4 * 2 < header.MipBytes(0);
-		}
-
-		private void loadMip(string path, string role, bool linear, int targetWidth, ref SCANddsHeader header, ref Texture tex, ref int loadedMip, ref bool failed)
-		{
-			if (header == null && !SCANddsHeader.TryRead(path, out header, out string error))
-			{
-				failed = true;
-				Log.Error($"[{body.name}] {role} {path}: {error}");
-				return;
-			}
-
-			// Aim for about two texels per map pixel - bilinear at 1:1 looks soft next to the old full-res
-			// CPU sampling - unless that mip costs more than 32 MiB, then settle for 1:1 (the zoom map at
-			// high magnification lands here, where the 1:1 mip is already the base level or close to it).
-			int mip = header.MipForWidth(targetWidth * 2);
-
-			if (header.MipBytes(mip) > TextureBudget && header.MipForWidth(targetWidth) > mip)
-			{
-				mip = header.MipForWidth(targetWidth);
-			}
-
-			// The width this call would end up holding: the mip's own, or - for a file with no mip
-			// chain, where a downscale replaces the base level - the downscale's.
-			bool downscale = downscaleSize(header, targetWidth, out int dsWidth, out int dsHeight);
-			int wantWidth = downscale ? dsWidth : header.MipWidth(mip);
-
-			// Only ever grow, and never shrink. The mip compare alone is not enough: a file with one
-			// level always picks mip 0, so once loaded every later call - however much wider the map
-			// asking - matched "mip >= loadedMip" and returned, and the GPU downscale stayed at whatever
-			// the first caller wanted (small map at 360 px -> 1024x512, and then the big map at 1440 and
-			// a 4096 export both composited from that).
-			if (tex != null && mip >= loadedMip && wantWidth <= tex.width)
-			{
-				return;   // already holding this mip or a larger one, at this width or wider
-			}
-
-			// The mip chain is the file's own claim; nothing guarantees the bytes behind it were
-			// written. Check the range against the file's length before asking the loader to read it.
-			if (!header.TryMipRange(mip, out long mipOffset, out long mipBytes, out string rangeError))
-			{
-				failed = true;
-				Log.Error($"[{body.name}] {role} {path}: {rangeError}");
-				return;
-			}
-
-			float start = Time.realtimeSinceStartup;
-
-			try
-			{
-				Texture2DConfig config = header.ConfigForMip(mip, linear);
-				TextureLoadTask<Texture2D> task = TextureLoader.LoadOwnedTexture2D(config, path, mipOffset, mipBytes);
-				Texture2D loaded = task.GetTexture();
-
-				if (loaded == null)
-				{
-					throw new Exception("loader returned no texture");
-				}
-
-				loaded.name = $"SCANsat {body.name} {role} mip{mip}";
-				loaded.wrapModeU = TextureWrapMode.Repeat;   // longitude wraps at the seam
-				loaded.wrapModeV = TextureWrapMode.Clamp;
-				loaded.filterMode = FilterMode.Bilinear;
-
-				Texture result = loaded;
-				string note = "";
-
-				// No mip chain to choose from, so the only level is the full-size one (RSS ships most of
-				// its PluginData maps that way: 16K, one level, 128 MiB). When a GPU downscale that covers
-				// the request is clearly smaller, keep that instead and release the base level - the
-				// transient cost is the same, the resident cost drops from 128 MiB to 2.
-				if (downscale)
-				{
-					long rtBytes = (long)dsWidth * dsHeight * 4;
-
-					RenderTexture rt = new RenderTexture(dsWidth, dsHeight, 0, RenderTextureFormat.ARGB32, linear ? RenderTextureReadWrite.Linear : RenderTextureReadWrite.sRGB);
-					rt.name = $"SCANsat {body.name} {role} downscale";
-					rt.wrapModeU = TextureWrapMode.Repeat;
-					rt.wrapModeV = TextureWrapMode.Clamp;
-					rt.filterMode = FilterMode.Bilinear;
-					rt.useMipMap = false;
-					rt.Create();
-					Graphics.Blit(loaded, rt);
-					UnityEngine.Object.Destroy(loaded);
-					result = rt;
-					note = $"; no mip chain, kept a {dsWidth}x{dsHeight} GPU downscale ({rtBytes / 1048576f:F1} MiB) and released the base level";
-				}
-
-				if (tex != null)
-				{
-					destroyTexture(tex);
-				}
-
-				tex = result;
-				loadedMip = mip;
-
-				SCANUtil.SCANlog("[{0}] {1}: mip {2}/{3} ({4}x{5} {6}, {7:F1} MiB at offset {8}) for target width {9}px in {10:F0} ms{11}",
-					body.name, role, mip, header.MipCount, config.Width, config.Height, header.FormatName,
-					mipBytes / 1048576f, mipOffset, targetWidth, (Time.realtimeSinceStartup - start) * 1000f, note);
-			}
-			catch (Exception e)
-			{
-				failed = true;
-				Log.Error($"[{body.name}] {role} {path}: mip {mip} failed to load");
-				Log.Exception(e);
-			}
-		}
-
-		private static void destroyTexture(Texture t)
-		{
-			if (t is RenderTexture rt)
-			{
-				rt.Release();
-			}
-
-			UnityEngine.Object.Destroy(t);
-		}
-
-		public void Release()
-		{
-			if (colorTex != null)
-			{
-				destroyTexture(colorTex);
-				colorTex = null;
-			}
-
-			if (normalTex != null)
-			{
-				destroyTexture(normalTex);
-				normalTex = null;
-			}
-
-			colorMip = -1;
-			normalMip = -1;
-		}
-
-		public string TextureState()
-		{
-			return $"{body.name} Visual textures: colorMap={(colorMapPath ?? "none")}, normalMap={(normalMapPath ?? "none")}, heightMap={(heightMapPath ?? "none")}";
-		}
-	}
 
 	[KSPScenario(ScenarioCreationOptions.AddToAllGames | ScenarioCreationOptions.AddToExistingGames, GameScenes.FLIGHT, GameScenes.SPACECENTER, GameScenes.TRACKSTATION)]
 	public class SCANcontroller : ScenarioModule
@@ -611,21 +244,31 @@ namespace SCANsat
 			GetVisualMapTexturesForBody(b, out material, out string gasRampTextureName, out string colorMapTextureName, out string normalMapTextureName);
 
 			if (material == null)
+			{
 				return false;
+			}
 
 			if (colorMapTextureName != null)
+			{
 				colorTex = material.GetTexture(colorMapTextureName);
+			}
 
 			if (normalMapTextureName != null)
+			{
 				normalTex = material.GetTexture(normalMapTextureName);
+			}
 
 			// Non-null only for a gas giant, whose "colour map" is a cloud pattern (see
 			// GetVisualMapTexturesForBody): the gradient the composite looks that pattern up in.
 			if (gasRampTextureName != null)
+			{
 				gasRamp = material.GetTexture(gasRampTextureName);
+			}
 
 			if (colorTex == null || colorTex.width <= 1 || colorTex.height <= 1)
+			{
 				return false;
+			}
 
 			return true;
 		}
@@ -661,6 +304,21 @@ namespace SCANsat
 				return true;
 			}
 
+			// A body on Parallax's scaled shader: Parallax unloads an off-screen body's textures as soon as it
+			// looks, so what getScaledSpaceSource loads for us is gone by the next composite, and each one
+			// loaded them again - ~200 ms a frame through a map's whole reveal. The copy made on the first
+			// load stands in from then on.
+			if (parallaxCopies.TryGetValue(b, out ParallaxCopy copy) && copy.color != null)
+			{
+				parallaxCopyOrder.Remove(b);
+				parallaxCopyOrder.Add(b);
+				colorTex = copy.color;
+				normalTex = copy.normal;
+				normalYChannel = copy.normalYChannel;
+				return true;
+			}
+
+			bool parallax = usesParallaxScaled(b);
 			if (!getScaledSpaceSource(b, out colorTex, out normalTex, out _, out gasRamp))
 			{
 				// A cfg body whose colour map would not load: OnDemand was told to skip it back in
@@ -677,7 +335,100 @@ namespace SCANsat
 
 			Texture2D n2d = normalTex as Texture2D;
 			normalYChannel = n2d != null ? SCANtextures.NormalYChannelFor(n2d.format) : 0;
+
+			if (parallax && gasRamp == null)
+			{
+				keepParallaxCopy(b, ref colorTex, ref normalTex, normalYChannel);
+			}
+
 			return true;
+		}
+
+		// GPU copies of Parallax-loaded Visual textures (see getVisualSource): exact, in their own compressed
+		// format, about 22 MB a body for Sol's 4k textures. A few bodies, least recently drawn freed first, and
+		// all of them with the scene.
+		private sealed class ParallaxCopy
+		{
+			internal Texture2D color, normal;
+			internal int normalYChannel;
+		}
+
+		private const int MaxParallaxCopies = 3;
+		private readonly Dictionary<CelestialBody, ParallaxCopy> parallaxCopies = new Dictionary<CelestialBody, ParallaxCopy>();
+		private readonly List<CelestialBody> parallaxCopyOrder = new List<CelestialBody>();
+
+		private static bool usesParallaxScaled(CelestialBody b)
+		{
+			MeshRenderer scaledMesh = b.scaledBody != null ? b.scaledBody.GetComponent<MeshRenderer>() : null;
+			Material material = scaledMesh != null ? scaledMesh.sharedMaterial : null;
+			string shaderName = material != null && material.shader != null ? material.shader.name : "";
+			// The same test GetVisualMapTexturesForBody makes before it asks Parallax to load the body
+			return shaderName.Contains("ParallaxScaled") || shaderName.Contains("HapkeScaled");
+		}
+
+		// Copy what Parallax loaded and hand the copies back in its place. A texture this device cannot copy
+		// is handed back as it is, and loaded again next time, as before.
+		private void keepParallaxCopy(CelestialBody b, ref Texture colorTex, ref Texture normalTex, int normalYChannel)
+		{
+			Texture2D color = gpuCopy(colorTex as Texture2D);
+			if (color == null)
+			{
+				return;
+			}
+
+			// A normal map that will not copy leaves both as they are: a copy without it would draw the map shaded
+			// this once and unshaded from then on
+			Texture2D normal = gpuCopy(normalTex as Texture2D);
+			if (normalTex != null && normal == null)
+			{
+				Destroy(color);
+				return;
+			}
+
+			parallaxCopies[b] = new ParallaxCopy { color = color, normal = normal, normalYChannel = normalYChannel };
+			parallaxCopyOrder.Remove(b);
+			parallaxCopyOrder.Add(b);
+			while (parallaxCopyOrder.Count > MaxParallaxCopies)
+			{
+				releaseParallaxCopy(parallaxCopyOrder[0]);
+			}
+
+			colorTex = color;
+			normalTex = normal;
+		}
+
+		// An exact copy on the GPU, every mip, nothing on the CPU; null when this device cannot copy it
+		private static Texture2D gpuCopy(Texture2D src)
+		{
+			if (src == null || (SystemInfo.copyTextureSupport & UnityEngine.Rendering.CopyTextureSupport.Basic) == 0)
+			{
+				return null;
+			}
+
+			Texture2D copy = new Texture2D(src.width, src.height, src.format, src.mipmapCount,
+				!UnityEngine.Experimental.Rendering.GraphicsFormatUtility.IsSRGBFormat(src.graphicsFormat))
+			{
+				name = "SCANsat copy of " + src.name,
+				filterMode = src.filterMode,
+				wrapModeU = src.wrapModeU,
+				wrapModeV = src.wrapModeV,
+				anisoLevel = src.anisoLevel,
+			};
+			copy.Apply(false, true);
+			Graphics.CopyTexture(src, copy);
+			return copy;
+		}
+
+		private void releaseParallaxCopy(CelestialBody b)
+		{
+			if (parallaxCopies.TryGetValue(b, out ParallaxCopy copy))
+			{
+				if (copy.color != null) { Destroy(copy.color); }
+				if (copy.normal != null) { Destroy(copy.normal); }
+				parallaxCopies.Remove(b);
+			}
+
+			parallaxCopyOrder.Remove(b);
 		}
 
 		/// <summary>
@@ -1498,7 +1249,7 @@ namespace SCANsat
 
 		/// <summary>
 		/// One frame's worth of a body's height map build, under the per-frame CPU budget the GPU map
-		/// builds share (SCANmap.claimBuildBudget): at least one row, then as many more as fit. The old
+		/// builds share (SCANmap.claimBuildBudget): at least one step, then as many more as fit. The old
 		/// one-row-per-call cadence made this frame-rate bound rather than CPU bound - the 64,800 PQS
 		/// samples are only about 80 ms of work, but they took 4.5 s on the Moon (RSS) and around ten
 		/// in a heavier scene, ~98% of it spent waiting for the next frame. Whoever owns the build (here,
@@ -1513,9 +1264,11 @@ namespace SCANsat
 
 			while (true)
 			{
-				d.generateHeightMap(360);
+				// 20 of a row's 360 samples a step (it must divide 360), the least a frame does: small
+				// enough that a slow PQS body cannot make a long frame of it
+				d.generateHeightMap(20);
 
-				// Every call either finishes the map or advances a row, so this always terminates.
+				// Every call either finishes the map or advances the row, so this always terminates.
 				if (d.Built || System.Diagnostics.Stopwatch.GetTimestamp() - start >= budget)
 				{
 					break;
@@ -1653,6 +1406,14 @@ namespace SCANsat
 				t.Release();
 			}
 			mapTextureHandler.Clear();
+			while (parallaxCopyOrder.Count > 0)
+			{
+				releaseParallaxCopy(parallaxCopyOrder[0]);
+			}
+
+			SCANmirageAtlas.ReleaseAll();
+			SCANmap.ReleaseBiomeTextures();
+			SCANmirage.ReleaseAll();
 		}
 
 		private void watcher(float sci, ScienceSubject sub, ProtoVessel v, bool b)
@@ -2027,7 +1788,9 @@ namespace SCANsat
 			{
 				case GameScenes.TRACKSTATION:
 					if (PlanetariumCamera.fetch == null || PlanetariumCamera.fetch.target == null)
+					{
 						break;
+					}
 					MapObject mo = PlanetariumCamera.fetch.target;
 
 					CelestialBody tgt = null;
@@ -2063,8 +1826,10 @@ namespace SCANsat
 
 					break;
 				case GameScenes.FLIGHT:
-					if (FlightGlobals.currentMainBody == null)   // null mid scene-teardown (called via OnDestroy)
+					if (FlightGlobals.currentMainBody == null)
+					{   // null mid scene-teardown (called via OnDestroy)
 						break;
+					}
 					if (b == FlightGlobals.currentMainBody)
 					{
 						return true;

@@ -42,6 +42,7 @@ namespace SCANsat.SCAN_Unity
 		private Vessel vessel;
 		private bool updateMap;
 		private bool rebuilding;
+		private float passStart, lastPassEnd, lastPassSeconds;   // the window's passes, for following the vessel
 		private bool narrowBand;
 		private StringBuilder infoString = new StringBuilder();
 		private System.Random gen;
@@ -369,6 +370,7 @@ namespace SCANsat.SCAN_Unity
 			spotmap.Terminator = SCANcontroller.controller.zoomMapTerminator;
 
 			rebuilding = true;
+			passStart = Time.realtimeSinceStartup;
 
 			spotmap.resetMap(t, ResourceToggle, narrowBand);
 		}
@@ -404,6 +406,7 @@ namespace SCANsat.SCAN_Unity
 			}
 
 			rebuilding = true;
+			passStart = Time.realtimeSinceStartup;
 
 			spotmap.resetMap(ResourceToggle, narrowBand);
 
@@ -635,9 +638,17 @@ namespace SCANsat.SCAN_Unity
 			else if (rebuilding)
 			{
 				rebuilding = false;
+				lastPassEnd = Time.realtimeSinceStartup;
+				lastPassSeconds = lastPassEnd - passStart;
 
 				uiElement.ResetRefresh();
 				uiElement.SetLegends(LegendToggle);   // the palette range and the biome list come from the finished pass
+			}
+
+			spotmap.HoldAutoRange = VesselLock && HighLogic.LoadedSceneIsFlight;
+			if (VesselLock && !rebuilding && HighLogic.LoadedSceneIsFlight)
+			{
+				followVessel();
 			}
 
 			if (OrbitToggle && ShowOrbit)
@@ -655,6 +666,35 @@ namespace SCANsat.SCAN_Unity
 				updateMap = false;
 				uiElement.UpdateMapTexture(spotmap.DisplayTexture);
 			}
+		}
+
+		// Locked to the vessel, the map re-centres on it once it has moved a map pixel, as soon as it has been idle
+		// as long as its last pass took: building at most half the time. A Mirage body's Visual map follows every few
+		// frames, its Altimetry and Biome a few times a second; a body whose terrain is slow to sample (PQS, not
+		// Mirage) every couple of seconds. The palette range only widens meanwhile (SCANmap.HoldAutoRange), so a
+		// height keeps its colour. The auto-refresh timer still re-centres too.
+		private void followVessel()
+		{
+			Vessel v = FlightGlobals.ActiveVessel;
+
+			if (v == null || Time.realtimeSinceStartup - lastPassEnd < lastPassSeconds)
+			{
+				return;
+			}
+
+			if (v.mainBody == body)
+			{
+				double lat = SCANUtil.fixLatShift(v.latitude);
+				double dLon = SCANUtil.fixLonShift(SCANUtil.fixLonShift(v.longitude) - spotmap.CenteredLong) * Math.Cos(lat * Mathf.Deg2Rad);
+				double dLat = lat - spotmap.CenteredLat;
+
+				if (Math.Sqrt(dLon * dLon + dLat * dLat) * spotmap.MapScale < 1)
+				{
+					return;
+				}
+			}
+
+			resetMapToVessel();
 		}
 
 		private void UpdateOrbitIcons(Orbit o)
@@ -1094,7 +1134,11 @@ namespace SCANsat.SCAN_Unity
 		{
 			SCANcontroller.controller.zoomMapType = map.MType.ToString();
 			SCANcontroller.controller.zoomMapColor = map.ColorMap;
-			SCANcontroller.controller.zoomMapResource = map.Resource.Name;
+			// A map has no resource when no resource is defined: keep the zoom map's own
+			if (map.Resource != null)
+			{
+				SCANcontroller.controller.zoomMapResource = map.Resource.Name;
+			}
 			SCANcontroller.controller.zoomMapResourceOn = map.ResourceActive;
 
 			initializeMapCenter(SCANUtil.fixLatShift(lat), SCANUtil.fixLonShift(lon), map.Body);
@@ -1341,7 +1385,7 @@ namespace SCANsat.SCAN_Unity
 				switch (spotmap.MType)
 				{
 					case mapType.Altimetry:
-						return body.pqsController != null;
+						return SCANUtil.isValidPQSTerrain(body);
 					case mapType.Biome:
 						return body.BiomeMap != null && SCAN_Settings_Config.Instance.LegendTooltips;
 				}

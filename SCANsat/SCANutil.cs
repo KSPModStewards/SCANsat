@@ -21,12 +21,11 @@ using UnityEngine;
 using System.Linq;
 using KSP.Localization;
 using SCANsat.SCAN_PartModules;
-using SCANsat.SCAN_Platform;
 using SCANsat.SCAN_Palettes;
 using SCANsat.SCAN_Data;
+using SCANsat.SCAN_Reflection;
 using SCANsat.SCAN_UI.UI_Framework;
 using palette = SCANsat.SCAN_UI.UI_Framework.SCANcolorUtil;
-using SCANsat.SCAN_Unity;
 using Log = KSPCommunityLib.Logging.Log;
 
 namespace SCANsat
@@ -298,6 +297,37 @@ namespace SCANsat
 		}
 
 		/// <summary>
+		/// Check whether a given Celestial Body supports altimetry through its PQS and return true if it doesn't.
+		/// </summary>
+		/// <param name="body">Celestial Body object</param>
+		/// <returns>True if the PQS controller is valid; false otherwise</returns>
+		public static bool isValidPQSTerrain(CelestialBody body)
+		{
+			if (body.pqsController != null)
+			{
+				if (body.pqsController.radiusMin == body.pqsController.radiusMax)
+				{
+					// Mirage displaces the terrain from its own archive but declares no PQS height bounds.
+					if (SCANmirage.IsMirageBody(body))
+					{
+						return true;
+					}
+
+					// Called for every sampled pixel: warn once per body.
+					if (flatTerrainWarned.Add(body.name))
+					{
+						SCANlog($"[WARNING] [{body.name}] PQS controller is perfectly flat; assume this is erroneous and treat as missing data.");
+					}
+					return false;
+				}
+				return true;
+			}
+			return false;
+		}
+
+		private static readonly HashSet<string> flatTerrainWarned = new HashSet<string>();
+
+		/// <summary>
 		/// Generate the default SCANterrainConfig for the provided body and set / update its entry in the masterTerrainNodes.
 		/// </summary>
 		/// <param name="body">CelestialBody instance to generate the SCANterrainConfig for</param>
@@ -349,6 +379,9 @@ namespace SCANsat
 			return false;
 		}
 
+		// Fraction of a Mirage body's measured span added at each end of its default range
+		private const double MirageRangePad = 0.1;
+
 		public static SCANterrainConfig generateTerrainConfig(CelestialBody b)
 		{
 			// Every body gets a config, PQS or not: the map, legend and colour-UI paths all assume one
@@ -370,7 +403,26 @@ namespace SCANsat
 				return authored;
 			}
 
-			if (b.pqsController == null)
+			if (SCANmirage.TryGetDeclaredRange(b, out double declaredMin, out double declaredMax))
+			{
+				// Mirage declares no PQS bounds. Its PQSMod's span is the most the terrain can take; the archive's
+				// coarsest tiles show what it does take, padded because coarse texels average the peaks and floors
+				// away (Sol's Mars spans 8.7 to 27 km of a declared 0 to 30.4).
+				double min = declaredMin, max = declaredMax;
+				string source = "declared span";
+				if (SCANmirage.TryMeasureRange(b, out double dataMin, out double dataMax))
+				{
+					double pad = (dataMax - dataMin) * MirageRangePad;
+					min = Math.Max(declaredMin, dataMin - pad);
+					max = Math.Min(declaredMax, dataMax + pad);
+					source = string.Format("archive {0:F0} m to {1:F0} m, padded", dataMin, dataMax);
+				}
+
+				newMin = ((float)min).Mathf_Round(-1);
+				newMax = ((float)max).Mathf_Round(-1);
+				SCANlog("[{0}] terrain range from Mirage ({1}): {2:F0} m to {3:F0} m", b.name, source, newMin, newMax);
+			}
+			else if (b.pqsController == null)
 			{
 				// Gas giants and other PQS-less bodies: nothing to measure, defaults apply (logged below).
 			}
@@ -390,11 +442,10 @@ namespace SCANsat
 					SCANlog($"[{b.name}] terrain range unavailable ({e.Message}); removing terrain reference.");
 					newMin = SCANconfigLoader.SCANNode.DefaultMinHeightRange;
 					newMax = SCANconfigLoader.SCANNode.DefaultMaxHeightRange;
-					b.pqsController = null;  // Remove the reference so SCANsat doesn't use altimetry (gas giant flat / invalid)
 				}
 			}
 
-			SCANlog("[{0}] terrain config generated: {1:F0} m to {2:F0} m{3}", b.name, newMin, newMax, b.pqsController == null ? " (no PQS controller: defaults)" : "");
+			SCANlog("[{0}] terrain config generated: {1:F0} m to {2:F0} m{3}", b.name, newMin, newMax, isValidPQSTerrain(b) ? "" : " (no PQS controller: defaults)");
 
 			float? clamp = null;
 			if (b.ocean)
@@ -920,7 +971,21 @@ namespace SCANsat
 
 		internal static double getElevation(CelestialBody body, double lon, double lat)
 		{
-			if (body.pqsController == null)
+			return getElevation(body, lon, lat, -1);
+		}
+
+		/// <summary>
+		/// Terrain height at a coordinate. mirageLevel is the archive level to sample on a Mirage body
+		/// (negative: the deepest); a map passes the level that matches its pixel size. Other bodies ignore it.
+		/// </summary>
+		internal static double getElevation(CelestialBody body, double lon, double lat, int mirageLevel)
+		{
+			if (SCANmirage.TryGetElevation(body, lon, lat, mirageLevel, out double mirageHeight))
+			{
+				return Math.Round(mirageHeight, 1);
+			}
+
+			if (!isValidPQSTerrain(body))
 			{
 				return 0;
 			}
@@ -933,7 +998,14 @@ namespace SCANsat
 
 		internal static double getElevation(CelestialBody body, int lon, int lat)
 		{
-			if (body.pqsController == null)
+			// The whole-degree grid of SCANdata's height map: a Mirage body at the level for one pixel per degree,
+			// a few tiles in all, not the deepest level's thousands
+			if (SCANmirage.TryGetElevation(body, lon, lat, SCANmirage.LevelForScale(body, 1), out double mirageHeight))
+			{
+				return Math.Round(mirageHeight, 1);
+			}
+
+			if (!isValidPQSTerrain(body))
 			{
 				return 0;
 			}
@@ -946,7 +1018,12 @@ namespace SCANsat
 
 		internal static double getElevation(this CelestialBody body, Vector3d worldPosition)
 		{
-			if (body.pqsController == null)
+			if (SCANmirage.TryGetElevation(body, body.GetLongitude(worldPosition), body.GetLatitude(worldPosition), -1, out double mirageHeight))
+			{
+				return Math.Max(0, mirageHeight);
+			}
+
+			if (!isValidPQSTerrain(body))
 			{
 				return 0;
 			}
@@ -985,9 +1062,9 @@ namespace SCANsat
 		{
 			foreach (var a in attrs)
 			{
-				if (a == null) continue;
-				if (Mathf.Abs(a.mapColor.g - 1f) > 0.01f) return false;
-				if (Mathf.Abs(a.mapColor.b - 1f) > 0.01f) return false;
+				if (a == null) { continue; }
+				if (Mathf.Abs(a.mapColor.g - 1f) > 0.01f) { return false; }
+				if (Mathf.Abs(a.mapColor.b - 1f) > 0.01f) { return false; }
 			}
 			return true;
 		}
@@ -1079,7 +1156,9 @@ namespace SCANsat
 
 			var palette = GetOrBuildPalette(body);
 			if (palette != null && i < palette.Length && palette[i] != null)
+			{
 				return palette[i];
+			}
 
 			return body.BiomeMap.Attributes[i];
 		}
@@ -1129,14 +1208,14 @@ namespace SCANsat
 		}
 		internal static Color getBiomeDisplayColor(CelestialBody body, int idx)
 		{
-			if (body == null || body.BiomeMap == null)
-				return Color.gray;
-			if (idx < 0 || idx >= body.BiomeMap.Attributes.Length)
-				return Color.gray;
+			if (body == null || body.BiomeMap == null) { return Color.gray; }
+			if (idx < 0 || idx >= body.BiomeMap.Attributes.Length) { return Color.gray; }
 
 			var palette = GetOrBuildPalette(body);
 			if (palette != null && palette[idx] != null)
+			{
 				return palette[idx].mapColor;
+			}
 
 			return body.BiomeMap.Attributes[idx].mapColor;
 		}
@@ -1488,7 +1567,7 @@ namespace SCANsat
 			mouseRay.origin = ScaledSpace.ScaledToLocalSpace(mouseRay.origin);
 			Vector3d relOrigin = mouseRay.origin - body.position;
 			Vector3d relSurfacePosition;
-			double curRadius = body.pqsController == null ? body.Radius : body.pqsController.radiusMax;
+			double curRadius = isValidPQSTerrain(body) ? body.pqsController.radiusMax : body.Radius;
 			double lastRadius = 0;
 			double error = 0;
 			int loops = 0;
@@ -1498,18 +1577,22 @@ namespace SCANsat
 				if (PQS.LineSphereIntersection(relOrigin, mouseRay.direction, curRadius, out relSurfacePosition))
 				{
 					Vector3d surfacePoint = body.position + relSurfacePosition;
-					double alt = body.pqsController == null ? 0 : body.pqsController.GetSurfaceHeight(QuaternionD.AngleAxis(body.GetLongitude(surfacePoint), Vector3d.down) * QuaternionD.AngleAxis(body.GetLatitude(surfacePoint), Vector3d.forward) * Vector3d.right);
-					error = Math.Abs(curRadius - alt);
-					if (body.pqsController == null || error < (body.pqsController.radiusMax - body.pqsController.radiusMin) / 100)
+					bool use_pqs = false;
+					if (isValidPQSTerrain(body))
+					{
+						double alt = body.pqsController.GetSurfaceHeight(QuaternionD.AngleAxis(body.GetLongitude(surfacePoint), Vector3d.down) * QuaternionD.AngleAxis(body.GetLatitude(surfacePoint), Vector3d.forward) * Vector3d.right);
+						error = Math.Abs(curRadius - alt);
+						if ((body.pqsController.radiusMax - body.pqsController.radiusMin) / 100 <= error)
+						{
+							use_pqs = true;
+							lastRadius = curRadius;
+							curRadius = alt;
+							loops++;
+						}
+					}
+					if (!use_pqs)
 					{
 						return new SCANCoordinates(fixLonShift((body.GetLongitude(surfacePoint))), fixLatShift(body.GetLatitude(surfacePoint)));
-					}
-					else
-					{
-
-						lastRadius = curRadius;
-						curRadius = alt;
-						loops++;
 					}
 				}
 				else
