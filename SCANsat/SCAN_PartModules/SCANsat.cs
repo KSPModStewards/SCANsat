@@ -23,7 +23,7 @@ using KSP.Localization;
 
 using UnityEngine;
 using palette = SCANsat.SCAN_UI.UI_Framework.SCANcolorUtil;
-using Log = KSPBuildTools.Log;
+using Log = KSPCommunityLib.Logging.Log;
 
 namespace SCANsat.SCAN_PartModules
 {
@@ -282,7 +282,7 @@ namespace SCANsat.SCAN_PartModules
 
 			if (fov != 0)
 			{
-				sb.Append(Localizer.Format("#autoLOC_SCANsat_FOV", fov.ToString("F1") + "°"));
+				sb.Append(Localizer.Format("#autoLOC_SCANsat_FOV", fov.ToString("F1") + "Â°"));
 			}
 
 			sb.AppendLine();
@@ -530,7 +530,7 @@ namespace SCANsat.SCAN_PartModules
 				{
 					scanInfoFOV.guiActive = true;
 					scanInfoPower.guiActive = true;
-					scanFOV = string.Format("{0}°", CurrentFOV(alt).ToString("N1"));
+					scanFOV = string.Format("{0}Â°", CurrentFOV(alt).ToString("N1"));
 
 					if (requireLight && SCAN_Settings_Config.Instance.DaylightCheck)
 					{
@@ -562,7 +562,7 @@ namespace SCANsat.SCAN_PartModules
 				{
 					scanInfoFOV.guiActive = true;
 					scanInfoPower.guiActive = true;
-					scanFOV = string.Format("{0}°", CurrentFOV(alt).ToString("N1"));
+					scanFOV = string.Format("{0}Â°", CurrentFOV(alt).ToString("N1"));
 					if (requireLight && SCAN_Settings_Config.Instance.DaylightCheck)
 					{
 						scanInfoDaylight.guiActive = true;

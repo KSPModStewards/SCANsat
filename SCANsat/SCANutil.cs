@@ -21,12 +21,12 @@ using UnityEngine;
 using System.Linq;
 using KSP.Localization;
 using SCANsat.SCAN_PartModules;
-using SCANsat.SCAN_Platform;
 using SCANsat.SCAN_Palettes;
 using SCANsat.SCAN_Data;
+using SCANsat.SCAN_Reflection;
 using SCANsat.SCAN_UI.UI_Framework;
 using palette = SCANsat.SCAN_UI.UI_Framework.SCANcolorUtil;
-using SCANsat.SCAN_Unity;
+using Log = KSPCommunityLib.Logging.Log;
 
 namespace SCANsat
 {
@@ -251,7 +251,7 @@ namespace SCANsat
 		}
 
 		/// <summary>
-		/// For a given Celestial Body name this returns the SCANdata instance if it exists in the SCANcontroller master dictionary; return is null if the SCANdata does not exist for that body (ie it has never been visited while SCANsat has been active), or if the SCANcontroller Scenario Module has not been loaded.
+		/// For a given Celestial Body name this returns the SCANdata instance if it exists in the SCANcontroller master dictionary; return is null if the SCANdata does not exist for that body (ie it has never been visited while SCANsat has been active).
 		/// </summary>
 		/// <param name="BodyName">Name of celestial body (do not use displayName string)</param>
 		/// <returns>SCANdata instance for the given Celestial Body; null if none exists</returns>
@@ -263,6 +263,200 @@ namespace SCANsat
 			}
 
 			return SCANcontroller.controller.getData(BodyName);
+		}
+
+		/// <summary>
+		/// For a given Celestial Body, this returns the SCANterrainConfig instance if it exists in the SCANcontroller master dictionary; return is null if the SCANterrainConfig does not exist for that body (likely not generated or loaded properly).
+		/// </summary>
+		/// <param name="body">Instance of celestial body</param>
+		/// <returns>SCANterrainConfig instance for the given Celestial Body; null if none exists</returns>
+		public static SCANterrainConfig getTerrainConfig(CelestialBody body)
+		{
+			return getTerrainConfig(body.bodyName);
+		}
+
+		/// <summary>
+		/// For a given SCANdata instance of a celestial body, this returns the SCANterrainConfig instance if it exists in the SCANcontroller master dictionary; return is null if the SCANterrainConfig does not exist for that body (likely not generated or loaded properly).
+		/// </summary>
+		/// <param name="data">SCANdata instance for a celestial body</param>
+		/// <returns>SCANterrainConfig instance for the given Celestial Body; null if none exists</returns>
+		public static SCANterrainConfig getTerrainConfig(SCANdata data)
+		{
+			return getTerrainConfig(data.Body.bodyName);
+		}
+
+		/// <summary>
+		/// For a given Celestial Body name, this returns the SCANterrainConfig instance if it exists in the SCANcontroller master dictionary; return is null if the SCANterrainConfig does not exist for that body (likely not generated or loaded properly).
+		/// </summary>
+		/// <param name="BodyName">Name of celestial body (do not use displayName string)</param>
+		/// <returns>SCANterrainConfig instance for the given Celestial Body; null if none exists</returns>
+		public static SCANterrainConfig getTerrainConfig(string BodyName)
+		{
+			// masterTerrainNodes is static: no ScenarioModule instance needed (it is null at the main menu, where configs are first generated).
+			return SCANcontroller.getTerrainNode(BodyName);
+		}
+
+		/// <summary>
+		/// Check whether a given Celestial Body supports altimetry through its PQS and return true if it doesn't.
+		/// </summary>
+		/// <param name="body">Celestial Body object</param>
+		/// <returns>True if the PQS controller is valid; false otherwise</returns>
+		public static bool isValidPQSTerrain(CelestialBody body)
+		{
+			if (body.pqsController != null)
+			{
+				if (body.pqsController.radiusMin == body.pqsController.radiusMax)
+				{
+					// Mirage displaces the terrain from its own archive but declares no PQS height bounds.
+					if (SCANmirage.IsMirageBody(body))
+					{
+						return true;
+					}
+
+					// Called for every sampled pixel: warn once per body.
+					if (flatTerrainWarned.Add(body.name))
+					{
+						SCANlog($"[WARNING] [{body.name}] PQS controller is perfectly flat; assume this is erroneous and treat as missing data.");
+					}
+					return false;
+				}
+				return true;
+			}
+			return false;
+		}
+
+		private static readonly HashSet<string> flatTerrainWarned = new HashSet<string>();
+
+		/// <summary>
+		/// Generate the default SCANterrainConfig for the provided body and set / update its entry in the masterTerrainNodes.
+		/// </summary>
+		/// <param name="body">CelestialBody instance to generate the SCANterrainConfig for</param>
+		/// <returns>SCANterrainConfig instance for the given Celestial Body</returns>
+		/// <summary>
+		/// Read the body's authored height range from a SCANSAT_TERRAIN node, if a pack or patch ships
+		/// one. Same shape as SCANSAT_BODY_TEXTURES: a top-level node keyed by body name.
+		///
+		///   SCANSAT_TERRAIN:NEEDS[RealSolarSystem]
+		///   {
+		///       name = Mimas
+		///       minHeightRange = -400
+		///       maxHeightRange = 5100
+		///   }
+		/// </summary>
+		private static bool authoredTerrainRange(CelestialBody b, ref float min, ref float max)
+		{
+			ConfigNode[] nodes = GameDatabase.Instance.GetConfigNodes("SCANSAT_TERRAIN");
+
+			if (nodes == null)
+			{
+				return false;
+			}
+
+			for (int i = 0; i < nodes.Length; i++)
+			{
+				ConfigNode node = nodes[i];
+
+				if (!node.HasValue("name") || node.GetValue("name") != b.bodyName)
+				{
+					continue;
+				}
+
+				float authoredMin, authoredMax;
+
+				if (!float.TryParse(node.GetValue("minHeightRange"), out authoredMin)
+					|| !float.TryParse(node.GetValue("maxHeightRange"), out authoredMax)
+					|| authoredMax <= authoredMin)
+				{
+					SCANlog("[{0}] SCANSAT_TERRAIN node is unusable (needs minHeightRange < maxHeightRange); ignoring it", b.name);
+					return false;
+				}
+
+				min = authoredMin;
+				max = authoredMax;
+				return true;
+			}
+
+			return false;
+		}
+
+		// Fraction of a Mirage body's measured span added at each end of its default range
+		private const double MirageRangePad = 0.1;
+
+		public static SCANterrainConfig generateTerrainConfig(CelestialBody b)
+		{
+			// Every body gets a config, PQS or not: the map, legend and colour-UI paths all assume one
+			// exists per body (the master dictionary replaced a per-SCANdata field that was never null).
+			// Gas giants and other PQS-less bodies simply get the default height range.
+			float newMin = SCANconfigLoader.SCANNode.DefaultMinHeightRange;
+			float newMax = SCANconfigLoader.SCANNode.DefaultMaxHeightRange;
+
+			// An authored SCANSAT_TERRAIN node wins outright: it is a range measured from the body's own
+			// terrain, where pqsController.radiusMin/Max below is only a guess - and for a Kopernicus body
+			// built from a template it is the template's guess, shared with every sibling.
+			if (authoredTerrainRange(b, ref newMin, ref newMax))
+			{
+				SCANlog("[{0}] terrain range authored: {1:F0} m to {2:F0} m", b.name, newMin, newMax);
+
+				SCANterrainConfig authored = new SCANterrainConfig(newMin, newMax, b.ocean ? (float?)0 : null, PaletteLoader(SCANconfigLoader.SCANNode.DefaultPalette, 7), 7, false, false, b);
+				authored.SetGenerated(false);   // measured and declared, never overridden by a guess
+				SCANcontroller.addToTerrainConfigData(b.bodyName, authored);
+				return authored;
+			}
+
+			if (SCANmirage.TryGetDeclaredRange(b, out double declaredMin, out double declaredMax))
+			{
+				// Mirage declares no PQS bounds. Its PQSMod's span is the most the terrain can take; the archive's
+				// coarsest tiles show what it does take, padded because coarse texels average the peaks and floors
+				// away (Sol's Mars spans 8.7 to 27 km of a declared 0 to 30.4).
+				double min = declaredMin, max = declaredMax;
+				string source = "declared span";
+				if (SCANmirage.TryMeasureRange(b, out double dataMin, out double dataMax))
+				{
+					double pad = (dataMax - dataMin) * MirageRangePad;
+					min = Math.Max(declaredMin, dataMin - pad);
+					max = Math.Min(declaredMax, dataMax + pad);
+					source = string.Format("archive {0:F0} m to {1:F0} m, padded", dataMin, dataMax);
+				}
+
+				newMin = ((float)min).Mathf_Round(-1);
+				newMax = ((float)max).Mathf_Round(-1);
+				SCANlog("[{0}] terrain range from Mirage ({1}): {2:F0} m to {3:F0} m", b.name, source, newMin, newMax);
+			}
+			else if (b.pqsController == null)
+			{
+				// Gas giants and other PQS-less bodies: nothing to measure, defaults apply (logged below).
+			}
+			else
+			{
+				try
+				{
+					newMin = ((float)(b.pqsController.radiusMin - b.pqsController.radius)).Mathf_Round(-1);
+					newMax = ((float)(b.pqsController.radiusMax - b.pqsController.radius)).Mathf_Round(-1);
+					if (newMin == newMax)
+					{
+						throw new Exception("Gas Giant / Flat Body");  // Clamp altimetry if body is perfectly smooth / gas giant
+					}
+				}
+				catch (Exception e)
+				{
+					SCANlog($"[{b.name}] terrain range unavailable ({e.Message}); removing terrain reference.");
+					newMin = SCANconfigLoader.SCANNode.DefaultMinHeightRange;
+					newMax = SCANconfigLoader.SCANNode.DefaultMaxHeightRange;
+				}
+			}
+
+			SCANlog("[{0}] terrain config generated: {1:F0} m to {2:F0} m{3}", b.name, newMin, newMax, isValidPQSTerrain(b) ? "" : " (no PQS controller: defaults)");
+
+			float? clamp = null;
+			if (b.ocean)
+			{
+				clamp = 0;
+			}
+
+			SCANterrainConfig config = new SCANterrainConfig(newMin, newMax, clamp, PaletteLoader(SCANconfigLoader.SCANNode.DefaultPalette, 7), 7, false, false, b);
+			config.SetGenerated(true);   // guessed from PQS, not authored in a cfg and not set by the user
+			SCANcontroller.addToTerrainConfigData(b.bodyName, config);  // Add to masterTerrainNodes dictionary in SCANcontroller
+			return config;
 		}
 
 		/// <summary>
@@ -535,6 +729,10 @@ namespace SCANsat
 		public static double[] cosLookUp = new double[180];
 		public static DictionaryValueList<CelestialBody, string> localizedBodyNames = new DictionaryValueList<CelestialBody, string>();
 
+		/* Biome Map Encoding Data */
+		private static Dictionary<string, CBAttributeMapSO.MapAttribute[]> _scanBiomePaletteCache
+			= new Dictionary<string, CBAttributeMapSO.MapAttribute[]>();
+
 		internal static bool isCovered(double lon, double lat, SCANdata data, SCANtype type)
 		{
 			int ilon = icLON(lon);
@@ -773,7 +971,21 @@ namespace SCANsat
 
 		internal static double getElevation(CelestialBody body, double lon, double lat)
 		{
-			if (body.pqsController == null)
+			return getElevation(body, lon, lat, -1);
+		}
+
+		/// <summary>
+		/// Terrain height at a coordinate. mirageLevel is the archive level to sample on a Mirage body
+		/// (negative: the deepest); a map passes the level that matches its pixel size. Other bodies ignore it.
+		/// </summary>
+		internal static double getElevation(CelestialBody body, double lon, double lat, int mirageLevel)
+		{
+			if (SCANmirage.TryGetElevation(body, lon, lat, mirageLevel, out double mirageHeight))
+			{
+				return Math.Round(mirageHeight, 1);
+			}
+
+			if (!isValidPQSTerrain(body))
 			{
 				return 0;
 			}
@@ -786,7 +998,14 @@ namespace SCANsat
 
 		internal static double getElevation(CelestialBody body, int lon, int lat)
 		{
-			if (body.pqsController == null)
+			// The whole-degree grid of SCANdata's height map: a Mirage body at the level for one pixel per degree,
+			// a few tiles in all, not the deepest level's thousands
+			if (SCANmirage.TryGetElevation(body, lon, lat, SCANmirage.LevelForScale(body, 1), out double mirageHeight))
+			{
+				return Math.Round(mirageHeight, 1);
+			}
+
+			if (!isValidPQSTerrain(body))
 			{
 				return 0;
 			}
@@ -799,7 +1018,12 @@ namespace SCANsat
 
 		internal static double getElevation(this CelestialBody body, Vector3d worldPosition)
 		{
-			if (body.pqsController == null)
+			if (SCANmirage.TryGetElevation(body, body.GetLongitude(worldPosition), body.GetLatitude(worldPosition), -1, out double mirageHeight))
+			{
+				return Math.Max(0, mirageHeight);
+			}
+
+			if (!isValidPQSTerrain(body))
 			{
 				return 0;
 			}
@@ -834,6 +1058,52 @@ namespace SCANsat
 			return amount;
 		}
 
+		private static bool IsGrayscaleEncoded(CBAttributeMapSO.MapAttribute[] attrs)
+		{
+			foreach (var a in attrs)
+			{
+				if (a == null) { continue; }
+				if (Mathf.Abs(a.mapColor.g - 1f) > 0.01f) { return false; }
+				if (Mathf.Abs(a.mapColor.b - 1f) > 0.01f) { return false; }
+			}
+			return true;
+		}
+
+		public static CBAttributeMapSO.MapAttribute[] GetOrBuildPalette(CelestialBody body)
+		{
+			// Public, and third parties reflect into SCANUtil: a body with no biome map - a gas giant,
+			// a Kopernicus body still being built - must come back as "no palette", not an NRE. Every
+			// caller already falls back to the stock attributes when this returns null.
+			if (body == null || body.BiomeMap == null || body.BiomeMap.Attributes == null)
+			{
+				return null;
+			}
+
+			if (_scanBiomePaletteCache.TryGetValue(body.name, out var cached))
+			{
+				return cached;
+			}
+
+			var src = body.BiomeMap.Attributes;
+			if (!IsGrayscaleEncoded(src))
+			{
+				_scanBiomePaletteCache[body.name] = body.BiomeMap.Attributes;
+				return body.BiomeMap.Attributes;
+			}
+
+			// Build replacements with categorical hues via golden-ratio HSV
+			var replacements = new CBAttributeMapSO.MapAttribute[src.Length];
+			for (int i = 0; i < src.Length; i++)
+			{
+				if (src[i] == null) { continue; }
+				var clone = new CBAttributeMapSO.MapAttribute(src[i]);  // Copy all attributes
+				clone.mapColor = Color.HSVToRGB((i * 0.61803398875f) % 1f, 1f, 1f);
+				replacements[i] = clone;
+			}
+			_scanBiomePaletteCache[body.name] = replacements;
+			return replacements;
+		}
+
 		private static int getBiomeIndex(CelestialBody body, double lon, double lat)
 		{
 			if (body.BiomeMap == null)
@@ -850,6 +1120,7 @@ namespace SCANsat
 			}
 
 			CBAttributeMapSO.MapAttribute att = body.BiomeMap.GetAtt(Mathf.Deg2Rad * lat, Mathf.Deg2Rad * lon);
+
 			for (int i = 0; i < body.BiomeMap.Attributes.Length; ++i)
 			{
 				if (body.BiomeMap.Attributes[i] == att)
@@ -881,6 +1152,12 @@ namespace SCANsat
 			if (i == -1)
 			{
 				return null;
+			}
+
+			var palette = GetOrBuildPalette(body);
+			if (palette != null && i < palette.Length && palette[i] != null)
+			{
+				return palette[i];
 			}
 
 			return body.BiomeMap.Attributes[i];
@@ -928,6 +1205,19 @@ namespace SCANsat
 			}
 
 			sb.Append(string.IsNullOrEmpty(a.displayname) ? a.name : Localizer.Format(a.displayname));
+		}
+		internal static Color getBiomeDisplayColor(CelestialBody body, int idx)
+		{
+			if (body == null || body.BiomeMap == null) { return Color.gray; }
+			if (idx < 0 || idx >= body.BiomeMap.Attributes.Length) { return Color.gray; }
+
+			var palette = GetOrBuildPalette(body);
+			if (palette != null && palette[idx] != null)
+			{
+				return palette[idx].mapColor;
+			}
+
+			return body.BiomeMap.Attributes[idx].mapColor;
 		}
 
 		internal static int countBits(int i)
@@ -1277,7 +1567,7 @@ namespace SCANsat
 			mouseRay.origin = ScaledSpace.ScaledToLocalSpace(mouseRay.origin);
 			Vector3d relOrigin = mouseRay.origin - body.position;
 			Vector3d relSurfacePosition;
-			double curRadius = body.pqsController == null ? body.Radius : body.pqsController.radiusMax;
+			double curRadius = isValidPQSTerrain(body) ? body.pqsController.radiusMax : body.Radius;
 			double lastRadius = 0;
 			double error = 0;
 			int loops = 0;
@@ -1287,18 +1577,22 @@ namespace SCANsat
 				if (PQS.LineSphereIntersection(relOrigin, mouseRay.direction, curRadius, out relSurfacePosition))
 				{
 					Vector3d surfacePoint = body.position + relSurfacePosition;
-					double alt = body.pqsController == null ? 0 : body.pqsController.GetSurfaceHeight(QuaternionD.AngleAxis(body.GetLongitude(surfacePoint), Vector3d.down) * QuaternionD.AngleAxis(body.GetLatitude(surfacePoint), Vector3d.forward) * Vector3d.right);
-					error = Math.Abs(curRadius - alt);
-					if (body.pqsController == null || error < (body.pqsController.radiusMax - body.pqsController.radiusMin) / 100)
+					bool use_pqs = false;
+					if (isValidPQSTerrain(body))
+					{
+						double alt = body.pqsController.GetSurfaceHeight(QuaternionD.AngleAxis(body.GetLongitude(surfacePoint), Vector3d.down) * QuaternionD.AngleAxis(body.GetLatitude(surfacePoint), Vector3d.forward) * Vector3d.right);
+						error = Math.Abs(curRadius - alt);
+						if ((body.pqsController.radiusMax - body.pqsController.radiusMin) / 100 <= error)
+						{
+							use_pqs = true;
+							lastRadius = curRadius;
+							curRadius = alt;
+							loops++;
+						}
+					}
+					if (!use_pqs)
 					{
 						return new SCANCoordinates(fixLonShift((body.GetLongitude(surfacePoint))), fixLatShift(body.GetLatitude(surfacePoint)));
-					}
-					else
-					{
-
-						lastRadius = curRadius;
-						curRadius = alt;
-						loops++;
 					}
 				}
 				else
@@ -1340,15 +1634,30 @@ namespace SCANsat
 			}
 		}
 
+		// A message with nothing to substitute into it is not a format string: an exception message,
+		// a file path or an interpolated string that already did its own substitution can hold a
+		// brace, and string.Format would throw FormatException on it. Overload resolution prefers
+		// these over the params versions for a single-string call, so no call site changes.
+		internal static void SCANlog(string log)
+		{
+			Log.Message(log);
+		}
+
 		internal static void SCANlog(string log, params object[] stringObjects)
 		{
-			KSPBuildTools.Log.Message(string.Format(log, stringObjects));
+			Log.Message(string.Format(log, stringObjects));
+		}
+
+		[System.Diagnostics.Conditional("DEBUG")]
+		internal static void SCANdebugLog(string log)
+		{
+			Log.Debug(log);
 		}
 
 		[System.Diagnostics.Conditional("DEBUG")]
 		internal static void SCANdebugLog(string log, params object[] stringObjects)
 		{
-			KSPBuildTools.Log.Debug(string.Format(log, stringObjects));
+			Log.Debug(string.Format(log, stringObjects));
 		}
 
 		#endregion
@@ -1591,4 +1900,3 @@ namespace SCANsat
 	}
 }
 #endregion
-
