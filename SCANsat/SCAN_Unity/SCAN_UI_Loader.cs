@@ -493,8 +493,6 @@ namespace SCANsat.SCAN_Unity
 
 			SCANUtil.SCANlog("Shader asset bundle loaded; using platform bundle: {0}", shadersAssetName);
 
-			//shaders.Unload(false);
-
 			shadersLoaded = true;
 		}
 
@@ -503,7 +501,7 @@ namespace SCANsat.SCAN_Unity
 			if (!clearLoaded)
 			{
 				Texture2D clear = new Texture2D(1, 1);
-				clear.SetPixel(1, 1, palette.clear);
+				clear.SetPixel(0, 0, palette.clear);   // a 1x1 texture has its one pixel at (0, 0)
 				clear.Apply();
 
 				_clearSprite = Sprite.Create(clear, new Rect(0, 0, 1, 1), new Vector2(0.5f, 0.5f));
@@ -520,77 +518,12 @@ namespace SCANsat.SCAN_Unity
 					return;
 				}
 
-				if (skin.toggle.normal.background != null)
-				{
-					if (skin.toggle.normal.background.width > 33 && skin.toggle.normal.background.height > 33)
-					{
-						_toggleNormal = Sprite.Create(skin.toggle.normal.background, new Rect(16, 16, skin.toggle.normal.background.width - 32, skin.toggle.normal.background.height - 32), new Vector2(0.5f, 0.5f));
-					}
-					else
-					{
-						_toggleNormal = Sprite.Create(skin.toggle.normal.background, new Rect(0, 0, skin.toggle.normal.background.width, skin.toggle.normal.background.height), new Vector2(0.5f, 0.5f));
-					}
-				}
-
-				if (skin.toggle.hover.background != null)
-				{
-					if (skin.toggle.hover.background.width > 33 && skin.toggle.hover.background.height > 33)
-					{
-						_toggleHover = Sprite.Create(skin.toggle.hover.background, new Rect(16, 16, skin.toggle.hover.background.width - 32, skin.toggle.hover.background.height - 32), new Vector2(0.5f, 0.5f));
-					}
-					else
-					{
-						_toggleHover = Sprite.Create(skin.toggle.hover.background, new Rect(0, 0, skin.toggle.hover.background.width, skin.toggle.hover.background.height), new Vector2(0.5f, 0.5f));
-					}
-				}
-
-				if (skin.toggle.active.background != null)
-				{
-					if (skin.toggle.active.background.width > 33 && skin.toggle.active.background.height > 33)
-					{
-						_toggleActive = Sprite.Create(skin.toggle.active.background, new Rect(16, 16, skin.toggle.active.background.width - 32, skin.toggle.active.background.height - 32), new Vector2(0.5f, 0.5f));
-					}
-					else
-					{
-						_toggleActive = Sprite.Create(skin.toggle.active.background, new Rect(0, 0, skin.toggle.active.background.width, skin.toggle.active.background.height), new Vector2(0.5f, 0.5f));
-					}
-				}
-
-				if (skin.toggle.onNormal.background != null)
-				{
-					if (skin.toggle.onNormal.background.width > 33 && skin.toggle.onNormal.background.height > 33)
-					{
-						_toggleOn = Sprite.Create(skin.toggle.onNormal.background, new Rect(16, 16, skin.toggle.onNormal.background.width - 32, skin.toggle.onNormal.background.height - 32), new Vector2(0.5f, 0.5f));
-					}
-					else
-					{
-						_toggleOn = Sprite.Create(skin.toggle.onNormal.background, new Rect(0, 0, skin.toggle.onNormal.background.width, skin.toggle.onNormal.background.height), new Vector2(0.5f, 0.5f));
-					}
-				}
-
-				if (skin.toggle.onHover.background != null)
-				{
-					if (skin.toggle.onHover.background.width > 33 && skin.toggle.onHover.background.height > 33)
-					{
-						_toggleOnHover = Sprite.Create(skin.toggle.onHover.background, new Rect(16, 16, skin.toggle.onHover.background.width - 32, skin.toggle.onHover.background.height - 32), new Vector2(0.5f, 0.5f));
-					}
-					else
-					{
-						_toggleOnHover = Sprite.Create(skin.toggle.onHover.background, new Rect(0, 0, skin.toggle.onHover.background.width, skin.toggle.onHover.background.height), new Vector2(0.5f, 0.5f));
-					}
-				}
-
-				if (skin.toggle.onActive.background != null)
-				{
-					if (skin.toggle.onActive.background.width > 33 && skin.toggle.onActive.background.height > 33)
-					{
-						_toggleOnActive = Sprite.Create(skin.toggle.onActive.background, new Rect(16, 16, skin.toggle.onActive.background.width - 32, skin.toggle.onActive.background.height - 32), new Vector2(0.5f, 0.5f));
-					}
-					else
-					{
-						_toggleOnActive = Sprite.Create(skin.toggle.onActive.background, new Rect(0, 0, skin.toggle.onActive.background.width, skin.toggle.onActive.background.height), new Vector2(0.5f, 0.5f));
-					}
-				}
+				_toggleNormal = CreateToggleSprite(skin.toggle.normal.background);
+				_toggleHover = CreateToggleSprite(skin.toggle.hover.background);
+				_toggleActive = CreateToggleSprite(skin.toggle.active.background);
+				_toggleOn = CreateToggleSprite(skin.toggle.onNormal.background);
+				_toggleOnHover = CreateToggleSprite(skin.toggle.onHover.background);
+				_toggleOnActive = CreateToggleSprite(skin.toggle.onActive.background);
 
 				toggleLoaded = true;
 			}
@@ -621,6 +554,20 @@ namespace SCANsat.SCAN_Unity
 			{
 				spritesLoaded = true;
 			}
+		}
+
+		/// <summary>A toggle background as a sprite: the KSP skin's larger toggles carry a border that is cropped away (16 px per side), smaller ones are used whole.</summary>
+		private static Sprite CreateToggleSprite(Texture2D background)
+		{
+			if (background == null)
+			{
+				return null;
+			}
+
+			bool bordered = background.width > 33 && background.height > 33;
+			Rect rect = bordered ? new Rect(16, 16, background.width - 32, background.height - 32) : new Rect(0, 0, background.width, background.height);
+
+			return Sprite.Create(background, rect, new Vector2(0.5f, 0.5f));
 		}
 
 		private static void loadUnitySkin()
@@ -735,18 +682,8 @@ namespace SCANsat.SCAN_Unity
 				{
 					_unitySkinDef.verticalSlider.normal.background = s;
 				}
-				else if (s.name == "slider thumb")
-				{
-					_unitySkinDef.verticalSliderThumb.normal.background = s;
-				}
-				else if (s.name == "slider thumb hover")
-				{
-					_unitySkinDef.verticalSliderThumb.highlight.background = s;
-				}
-				else if (s.name == "slider thumb active")
-				{
-					_unitySkinDef.verticalSliderThumb.active.background = s;
-				}
+				// NOTE: the bundle carries one set of "slider thumb" sprites, so the duplicate cases that used to
+				// sit here (assigning verticalSliderThumb) were unreachable - and nothing reads that style anyway.
 				else if (s.name == "tooltip")
 				{
 					_unityTooltipBackground = s;
@@ -754,8 +691,6 @@ namespace SCANsat.SCAN_Unity
 			}
 
 			SCANUtil.SCANlog("Unity skin asset bundle loaded");
-
-			//images.Unload(false);
 
 			skinLoaded = true;
 		}

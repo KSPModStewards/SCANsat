@@ -38,39 +38,17 @@ namespace SCANsat.Unity.Unity
 		private TextHandler m_AnomalyNameText = null;
 		[SerializeField]
 		private GameObject m_AnomalyObject = null;
-		[SerializeField]
-		private Shader m_EdgeDetectShader = null;
-		[SerializeField]
-		private Shader m_GrayScaleShader = null;
 
 		private ISCAN_Instruments insInterface;
 		private RectTransform rect;
 		private Vector2 mouseStart;
 		private Vector3 windowStart;
 
-		//public Shader EdgeDetectShader
-		//{
-		//	get { return m_EdgeDetectShader; }
-		//}
-
-		//public Shader GrayScaleShader
-		//{
-		//	get { return m_GrayScaleShader; }
-		//}
-
 		protected override void Awake()
 		{
 			base.Awake();
 
 			rect = GetComponent<RectTransform>();
-
-			//string s;
-
-			//if (m_EdgeDetectShader != null)
-			//	s = m_EdgeDetectShader.name;
-
-			//if (m_GrayScaleShader != null)
-			//	s = m_GrayScaleShader.name;
 
 			Alpha(0);
 		}

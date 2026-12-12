@@ -13,28 +13,13 @@
  */
 #endregion
 
-using Contracts;
-using FinePrint.Contracts;
-using FinePrint.Contracts.Parameters;
 using KSPTextureLoader;
-using SCANsat.SCAN_Data;
 using SCANsat.SCAN_Map;
-using SCANsat.SCAN_Platform.Extensions.ConfigNodes;
-using SCANsat.SCAN_Reflection;
-using SCANsat.SCAN_Toolbar;
-using SCANsat.SCAN_UI.UI_Framework;
-using SCANsat.SCAN_Unity;
-using SCANsat.Unity.Interfaces;
 using System;
 using System.IO;
-using System.Collections;
 using System.Collections.Generic;
-using System.Linq;
 using UnityEngine;
-using UnityEngine.Events;
 using Log = KSPCommunityLib.Logging.Log;
-using palette = SCANsat.SCAN_UI.UI_Framework.SCANcolorUtil;
-
 
 namespace SCANsat
 {
@@ -123,16 +108,14 @@ namespace SCANsat
 			if (configuredBodies == null)
 			{
 				configuredBodies = new HashSet<string>();
+				string gameData = GameDataFolder();
 
-				ConfigNode[] nodes = GameDatabase.Instance.GetConfigNodes("SCANSAT_BODY_TEXTURES");
-				string gameDataFolder = Directory.GetParent(KSPUtil.ApplicationRootPath).FullName + "/GameData/";
-
-				for (int i = 0; i < nodes.Length; i++)
+				foreach (ConfigNode node in GameDatabase.Instance.GetConfigNodes("SCANSAT_BODY_TEXTURES"))
 				{
-					string name = nodes[i].GetValue("name");
-					string colorMap = nodes[i].GetValue("colorMap");
+					string name = node.GetValue("name");
+					string colorMap = node.GetValue("colorMap");
 
-					if (!string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(colorMap) && File.Exists(gameDataFolder + colorMap))
+					if (!string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(colorMap) && File.Exists((gameData + colorMap).Replace("\\", "/")))
 					{
 						configuredBodies.Add(name);
 					}
@@ -163,37 +146,40 @@ namespace SCANsat
 		{
 			body = b;
 
-			ConfigNode[] visualOverrides = GameDatabase.Instance.GetConfigNodes("SCANSAT_BODY_TEXTURES");
+			// Allow cfg definitions for custom planet packs: all paths relative to GameData.
+			string gameData = GameDataFolder();
 
-			for (int i = 0; i < visualOverrides.Length; i++)
+			foreach (ConfigNode node in GameDatabase.Instance.GetConfigNodes("SCANSAT_BODY_TEXTURES"))
 			{
-				ConfigNode node = visualOverrides[i];
-				if (node.HasValue("name"))
+				if (node.GetValue("name") == b.name)
 				{
-					string bodyName = node.GetValue("name");
-					if (bodyName == b.name)
-					{
-						GetTexturePathsFromConfig(node);
-						break;
-					}
+					GetTexturePathsFromConfig(node, gameData);
+					break;
 				}
 			}
 
 			SCANUtil.SCANlog(TextureState());
 		}
 
-		public void GetTexturePathsFromConfig(ConfigNode node)
+		/// <summary>Resolve the node's declared map paths against GameData; missing files warn once a session.</summary>
+		private void GetTexturePathsFromConfig(ConfigNode node, string gameData)
 		{
-			string bodyName = node.GetValue("name");
-			if (bodyName == body.name)
-			{
-				// Allow cfg definitions for custom planet packs: all paths relative to GameData.
-				string gameDataFolder = Directory.GetParent(KSPUtil.ApplicationRootPath).FullName + "/GameData/";
+			heightMapPath = resolve(gameData, node.GetValue("heightMap"));
+			normalMapPath = resolve(gameData, node.GetValue("normalMap"));
+			colorMapPath = resolve(gameData, node.GetValue("colorMap"));
+		}
 
-				heightMapPath = resolve(gameDataFolder, node.GetValue("heightMap"));
-				normalMapPath = resolve(gameDataFolder, node.GetValue("normalMap"));
-				colorMapPath = resolve(gameDataFolder, node.GetValue("colorMap"));
+		/* The folder every SCANSAT_BODY_TEXTURES path is relative to; resolved once per session */
+		private static string gameDataFolder;
+
+		internal static string GameDataFolder()
+		{
+			if (gameDataFolder == null)
+			{
+				gameDataFolder = Directory.GetParent(KSPUtil.ApplicationRootPath).FullName + "/GameData/";
 			}
+
+			return gameDataFolder;
 		}
 
 		private static string resolve(string baseFolder, string cfgPath)
@@ -222,20 +208,8 @@ namespace SCANsat
 		/// </summary>
 		public bool EnsureLoaded(int targetWidth)
 		{
-			// A RenderTexture downscale loses its contents on a graphics device reset; rebuild it then.
-			if (colorTex is RenderTexture crt && !crt.IsCreated())
-			{
-				destroyTexture(colorTex);
-				colorTex = null;
-				colorMip = -1;
-			}
-
-			if (normalTex is RenderTexture nrt && !nrt.IsCreated())
-			{
-				destroyTexture(normalTex);
-				normalTex = null;
-				normalMip = -1;
-			}
+			resetIfDeviceLost(ref colorTex, ref colorMip);
+			resetIfDeviceLost(ref normalTex, ref normalMip);
 
 			if (colorMapPath != null && !colorFailed)
 			{
@@ -367,10 +341,7 @@ namespace SCANsat
 					note = $"; no mip chain, kept a {dsWidth}x{dsHeight} GPU downscale ({rtBytes / 1048576f:F1} MiB) and released the base level";
 				}
 
-				if (tex != null)
-				{
-					destroyTexture(tex);
-				}
+				destroyTexture(tex);
 
 				tex = result;
 				loadedMip = mip;
@@ -387,6 +358,18 @@ namespace SCANsat
 			}
 		}
 
+		/// <summary>A RenderTexture downscale loses its contents on a graphics device reset; rebuild it then.</summary>
+		private static void resetIfDeviceLost(ref Texture tex, ref int loadedMip)
+		{
+			if (tex is RenderTexture rt && !rt.IsCreated())
+			{
+				destroyTexture(rt);
+				tex = null;
+				loadedMip = -1;
+			}
+		}
+
+		/// <summary>Destroy a loaded texture; nil-safe, and releases a downscale RenderTexture first.</summary>
 		private static void destroyTexture(Texture t)
 		{
 			if (t is RenderTexture rt)
@@ -399,18 +382,11 @@ namespace SCANsat
 
 		public void Release()
 		{
-			if (colorTex != null)
-			{
-				destroyTexture(colorTex);
-				colorTex = null;
-			}
+			destroyTexture(colorTex);
+			destroyTexture(normalTex);
 
-			if (normalTex != null)
-			{
-				destroyTexture(normalTex);
-				normalTex = null;
-			}
-
+			colorTex = null;
+			normalTex = null;
 			colorMip = -1;
 			normalMip = -1;
 		}
@@ -448,47 +424,27 @@ namespace SCANsat
 			}
 		}
 
-		public void GetMirageFromConfig(ConfigNode node)
-		{
-			string bodyName = node.GetValue("name");
-			if (bodyName == body.name)
+		private void GetMirageFromConfig(ConfigNode node)
 			{
-				// Allow cfg definitions for custom planet packs: all paths relative to GameData.
-				string gameDataFolder = Directory.GetParent(KSPUtil.ApplicationRootPath).FullName + "/GameData/";
-
 				string mirageFolder = node.GetValue("mirageTextures");
+
 				if (mirageFolder == null)
 				{
 					return;
 				}
 
-				baseMirageFolder = (gameDataFolder + mirageFolder).Replace("\\", "/");
-				string[] lod_folders = Directory.GetDirectories(baseMirageFolder);
-				bool lodsValid = verifyLOD(lod_folders.Length);
-				if (!lodsValid)
+				// Allow cfg definitions for custom planet packs: all paths relative to GameData.
+				baseMirageFolder = (SCANtextures.GameDataFolder() + mirageFolder).Replace("\\", "/");
+
+				// WIP scaffold: verifyLOD is handed the folder count rather than a level index, so this only
+				// passes while a Level_{count} folder happens to exist - rework when the Mirage file-tree
+				// loading lands.
+				if (!verifyLOD(Directory.GetDirectories(baseMirageFolder).Length))
 				{
 					SCANUtil.SCANlog($"[WARNING] SCANSAT_BODY_MIRAGE_CONFIG of {body.name} does not contain valid LOD folders.");
 					baseMirageFolder = null;
-					return;
 				}
 			}
-		}
-
-		private static string resolve(string baseFolder, string cfgPath)
-		{
-			if (string.IsNullOrEmpty(cfgPath))
-			{
-				return null;
-			}
-
-			string path = (baseFolder + cfgPath).Replace("\\", "/");
-			if (File.Exists(path))
-			{
-				return path;
-			}
-			SCANUtil.SCANlog($"[WARNING] SCANSAT_BODY_TEXTURES path \"GameData/{cfgPath}\" does not exist.");
-			return null;
-		}
 
 		private bool verifyLOD(int lod)
 		{

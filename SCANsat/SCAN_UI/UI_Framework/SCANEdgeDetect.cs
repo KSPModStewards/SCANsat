@@ -18,17 +18,9 @@ namespace SCANsat.SCAN_UI.UI_Framework
 
 		private void OnDestroy()
 		{
-			if (_rampTexture != null)
-			{
-				Destroy(_rampTexture);
-				_rampTexture = null;
-			}
-
-			if (_edgeDetectMaterial != null)
-			{
-				Destroy(_edgeDetectMaterial);
-				_edgeDetectMaterial = null;
-			}
+			// Destroy is nil-safe, and the component itself goes away holding these.
+			Destroy(_edgeDetectMaterial);
+			Destroy(_rampTexture);
 		}
 
 		private void SetMaterial()
@@ -58,17 +50,11 @@ namespace SCANsat.SCAN_UI.UI_Framework
 
 			_rampTexture.Apply();
 
-			// _Sensitivity and _SampleDistance are commented out in EdgeDetectColors, which hardcodes
-			// 0.75 for both: setting them did nothing. _RampTex is the shader's only input.
+			// EdgeDetectColors hard-codes its sample distance; _RampTex is the shader's only input.
 			_edgeDetectMaterial.SetTexture("_RampTex", _rampTexture);
 		}
 
 		private void OnEnable()
-		{
-			SetCameraFlag();
-		}
-
-		private void SetCameraFlag()
 		{
 			GetComponent<Camera>().depthTextureMode |= DepthTextureMode.DepthNormals;
 		}

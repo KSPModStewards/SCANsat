@@ -8,18 +8,18 @@
 Shader "Hidden/EdgeDetectColors" {
 	Properties {
 		_MainTex ("Base (RGB)", 2D) = "" {}
-	  _RampTex ("Base (RGB)", 2D) = "grayscaleRamp" {}
+		_RampTex ("Ramp", 2D) = "grayscaleRamp" {}
 	}
 
-Subshader {
-  Pass {
-	  ZTest Always Cull Off ZWrite Off
-    Fog { Mode off }
+	Subshader {
+		Pass {
+			ZTest Always Cull Off ZWrite Off
+			Fog { Mode off }
 
-      CGPROGRAM
-      #pragma vertex vert
-      #pragma fragment frag
-	    #include "UnityCG.cginc"
+			CGPROGRAM
+			#pragma vertex vert
+			#pragma fragment frag
+			#include "UnityCG.cginc"
 
 	struct v2f {
 		float4 pos : SV_POSITION;
@@ -29,54 +29,47 @@ Subshader {
 	sampler2D _MainTex;
 	uniform float4 _MainTex_TexelSize;
 
-	sampler2D _CameraDepthNormalsTexture;
+	sampler2D _CameraDepthNormalsTexture;   // bound by SCANEdgeDetect's DepthNormals camera flag
 
-	//uniform half4 _Sensitivity;
-	//uniform half _SampleDistance;
-  uniform sampler2D _RampTex;
+	// The anomaly camera never tuned these, so they are hard-coded (they were material properties
+	// once; setting them did nothing). Sample distance scales the vertex offsets; the two weights
+	// scale the normal and depth differences CheckSame compares against its thresholds.
+	static const half SAMPLE_DISTANCE = 0.75;
+	static const half NORMAL_WEIGHT = 0.75;
+	static const half DEPTH_WEIGHT = 0.75;
 
-	inline half CheckSame (half2 centerNormal, float centerDepth, half4 theSample)
+	inline half CheckSame(half2 centerNormal, float centerDepth, half4 theSample)
 	{
-		// difference in normals
-		// do not bother decoding normals - there's no need here
+		// difference in normals - no need to decode them here
+		half2 diff = abs(centerNormal - theSample.xy) * NORMAL_WEIGHT;
+		half isSameNormal = (diff.x + diff.y) * NORMAL_WEIGHT < 0.1;
 
-    half depth = 0.75;
-    half normal = 0.75;
+		// difference in depth, threshold scaled by the distance
+		float sampleDepth = DecodeFloatRG(theSample.zw);
+		float zdiff = abs(centerDepth - sampleDepth);
+		half isSameDepth = zdiff * DEPTH_WEIGHT < 0.09 * centerDepth;
 
-		half2 diff = abs(centerNormal - theSample.xy) * normal;
-		half isSameNormal = (diff.x + diff.y) * normal < 0.1;
-		// difference in depth
-		float sampleDepth = DecodeFloatRG (theSample.zw);
-		float zdiff = abs(centerDepth-sampleDepth);
-		// scale the required threshold by the distance
-		half isSameDepth = zdiff * depth < 0.09 * centerDepth;
-
-		// return:
-		// 1 - if normals and depth are similar enough
-		// 0 - otherwise
-
+		// 1 if normals and depth are similar enough, 0 otherwise
 		return isSameNormal * isSameDepth;
 	}
 
-	v2f vert( appdata_img v )
+	v2f vert(appdata_img v)
 	{
 		v2f o;
 		o.pos = UnityObjectToClipPos(v.vertex);
 
 		float2 uv = v.texcoord.xy;
 		o.uv[0] = uv;
-		#if UNITY_UV_STARTS_AT_TOP
+	#if UNITY_UV_STARTS_AT_TOP
 		if (_MainTex_TexelSize.y < 0)
-			uv.y = 1-uv.y; //colour not here.. but this shits things kind of..
-		#endif
+			uv.y = 1 - uv.y;   // the depth-normals texture is flipped on this API
+	#endif
 
-    half dist = 0.75;
-
-		//colours not in here?
-		o.uv[1] = uv + _MainTex_TexelSize.xy * half2(1,1) * dist;
-		o.uv[2] = uv + _MainTex_TexelSize.xy * half2(-1,-1) * dist;
-		o.uv[3] = uv + _MainTex_TexelSize.xy * half2(-1,1) * dist;
-		o.uv[4] = uv + _MainTex_TexelSize.xy * half2(1,-1) * dist;
+		// diagonal neighbours at SAMPLE_DISTANCE texels
+		o.uv[1] = uv + _MainTex_TexelSize.xy * half2(1, 1) * SAMPLE_DISTANCE;
+		o.uv[2] = uv + _MainTex_TexelSize.xy * half2(-1, -1) * SAMPLE_DISTANCE;
+		o.uv[3] = uv + _MainTex_TexelSize.xy * half2(-1, 1) * SAMPLE_DISTANCE;
+		o.uv[4] = uv + _MainTex_TexelSize.xy * half2(1, -1) * SAMPLE_DISTANCE;
 		return o;
 	}
 
@@ -87,27 +80,24 @@ Subshader {
 		half4 sample4 = tex2D(_CameraDepthNormalsTexture, i.uv[4].xy);
 
 		half edge = 1.0;
-
 		edge *= CheckSame(sample1.xy, DecodeFloatRG(sample1.zw), sample2);
 		edge *= CheckSame(sample3.xy, DecodeFloatRG(sample3.zw), sample4);
 
-    half4 col = half4(0,0,0,1);
+		half4 col = half4(0, 0, 0, 1);
+		if (edge > 0)
+			col = tex2D(_MainTex, i.uv[0].xy);
 
-		 if(edge > 0)
-         col = tex2D(_MainTex, i.uv[0].xy);
-
-	   fixed grayscale = Luminance(col.rgb);
-	   half2 remap = half2 (grayscale, .5);
-	   fixed4 output = tex2D(_RampTex, remap);
-	   output.a = col.a;
-	   return output;
+		// everything dark becomes dark amber; the originally-dark lines stay bright amber
+		fixed grayscale = Luminance(col.rgb);
+		half2 remap = half2(grayscale, .5);
+		fixed4 output = tex2D(_RampTex, remap);
+		output.a = col.a;
+		return output;
 	}
 
-	ENDCG
+			ENDCG
+		}
+	}
 
-  }
-}
-
-Fallback off
-
+	Fallback off
 }
