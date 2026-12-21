@@ -244,7 +244,6 @@ namespace SCANsat.SCAN_Map
 		readonly CelestialBody body;
 		readonly int level;
 		readonly bool window;   // tiles on request into a pool of slots; otherwise the whole body, read once
-		readonly bool heights;   // height tiles, for the shader's height pass; otherwise Visual's
 		readonly object owner;   // a window's map
 		int boundFrame;
 		readonly int tileSize, border, slotSize, columns, atlasSize;
@@ -852,7 +851,7 @@ namespace SCANsat.SCAN_Map
 					{
 						name = "SCANsat Mirage " + layer.name + " " + body.name + (window ? " window L" : " L") + level,
 						// Heights are read texel by texel and filtered in the shader
-						filterMode = heights ? FilterMode.Point : FilterMode.Bilinear,
+						filterMode = (i == (int)TextureType.Height) ? FilterMode.Point : FilterMode.Bilinear,
 						wrapMode = TextureWrapMode.Clamp,
 					};
 					p.texture.Apply(false, true);
@@ -902,10 +901,10 @@ namespace SCANsat.SCAN_Map
 			long bytes = 0;
 			foreach (Plane p in planes)
 			{
-				bytes += slots * slotBytesOf((TextureFormat)p.layer.format, slotSize);
+				bytes += (p == null) ? 0 : slots * slotBytesOf((TextureFormat)p.layer.format, slotSize);
 			}
 
-			Log.Message($"[{body.name}] Mirage {(heights ? "heights" : "Visual")}: {(window ? "window" : "whole body")} at level {level}, {slots} slots of {slotSize} px, "
+			Log.Message($"[{body.name}] Mirage: {(window ? "window" : "whole body")} at level {level}, {slots} slots of {slotSize} px, "
 				+ $"{string.Join(", ", Array.ConvertAll(planes, p => p.layer.name))} ({atlasSize} px atlases, {bytes / 1048576.0:F1} MB)");
 
 			if (window)
@@ -988,8 +987,8 @@ namespace SCANsat.SCAN_Map
 			{
 				lastWindowLogTime = now;
 
-				SCANUtil.SCANlog("[{0}] Mirage {5} window at level {1}: {2} tiles, {3} to read{4}", body.name, level, tiles.Count, placed,
-					placed < missing.Count ? string.Format(", {0} without a slot", missing.Count - placed) : "", heights ? "heights" : "Visual");
+				SCANUtil.SCANlog("[{0}] Mirage window at level {1}: {2} tiles, {3} to read{4}", body.name, level, tiles.Count, placed,
+					placed < missing.Count ? string.Format(", {0} without a slot", missing.Count - placed) : "");
 			}
 		}
 
@@ -1179,7 +1178,7 @@ namespace SCANsat.SCAN_Map
 
 				if (!window)
 				{
-					Log.Message($"[{body.name}] Mirage {(heights ? "heights" : "Visual")}: whole body at level {level} on the GPU in {clock.Elapsed.TotalSeconds:F2} s");
+					Log.Message($"[{body.name}] Mirage: whole body at level {level} on the GPU in {clock.Elapsed.TotalSeconds:F2} s");
 				}
 			}
 		}

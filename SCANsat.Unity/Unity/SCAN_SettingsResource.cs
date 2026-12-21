@@ -52,7 +52,6 @@ namespace SCANsat.Unity.Unity
 		private TextHandler m_BiomeMapHeight = null;
 
 		private bool loaded;
-		private bool ignoreWarning;
 		private ISCAN_Settings settings;
 
 		private void Update()
@@ -213,34 +212,6 @@ namespace SCANsat.Unity.Unity
 				return;
 			}
 
-			//if (isOn && !settings.ModuleManager && !ignoreWarning)
-			//{
-			//	if (SCAN_Settings.Instance == null)
-			//		return;
-
-			//	if (SCAN_Settings.Instance.WarningPopup != null)
-			//	{
-			//		SCAN_Settings.Instance.WarningPopup.FadeOut(true);
-			//		SCAN_Settings.Instance.WarningPopup = null;
-			//	}
-
-			//	if (SCAN_Settings.Instance.PopupPrefab == null)
-			//		return;
-
-			//	SCAN_Settings.Instance.WarningPopup = Instantiate(SCAN_Settings.Instance.PopupPrefab).GetComponent<SCAN_Popup>();
-
-			//	if (SCAN_Settings.Instance.WarningPopup == null)
-			//		return;
-
-			//	SCAN_Settings.Instance.WarningPopup.transform.SetParent(transform, false);
-
-			//	SCAN_Settings.Instance.WarningPopup.Setup(settings.ModuleManagerWarning);
-
-			//	SCAN_Settings.Instance.WarningPopup.OnSelectUpdate.AddListener(ConfirmStockDisable);
-
-			//	return;
-			//}
-
 			settings.DisableStock = isOn;
 
 			if (m_InstantScanToggle != null)
@@ -263,8 +234,6 @@ namespace SCANsat.Unity.Unity
 			{
 				return;
 			}
-
-			ignoreWarning = true;
 
 			settings.DisableStock = true;
 

@@ -735,7 +735,7 @@ namespace SCANsat.SCAN_Unity
 				}
 				catch (Exception e)
 				{
-					SCANUtil.SCANlog("KSPedia Database not ready; can't load SCANsat page; loading first page");
+					SCANUtil.SCANlog("KSPedia Database not ready; can't load SCANsat page; loading first page\n{0}", e);
 				}
 			}
 			else

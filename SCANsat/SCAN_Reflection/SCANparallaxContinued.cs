@@ -9,7 +9,6 @@ namespace SCANsat.SCAN_Reflection
 	static class SCANparallaxContinued
 	{
 		static MethodInfo x_ParallaxScaledBody_Load = null;
-		static MethodInfo x_ParallaxScaledBody_SetScaledMaterialParams = null;
 		static FieldInfo x_ParallaxScaledBody_scaledMaterial = null;
 		
 		static FieldInfo x_ConfigLoader_parallaxScaledBodies = null;
@@ -23,7 +22,6 @@ namespace SCANsat.SCAN_Reflection
 				Type parallaxScaledBody_Type = parallaxAssembly.assembly.GetType("Parallax.ParallaxScaledBody");
 				x_ParallaxScaledBody_Load = parallaxScaledBody_Type.GetMethod("Load", BindingFlags.Instance | BindingFlags.Public);
 				x_ParallaxScaledBody_scaledMaterial = parallaxScaledBody_Type.GetField("scaledMaterial", BindingFlags.Instance | BindingFlags.Public);
-				//x_ParallaxScaledBody_SetScaledMaterialParams = parallaxScaledBody_Type.GetMethod("SetScaledMaterialParams", BindingFlags.Instance | BindingFlags.Public);
 
 				Type parallaxConfigLoader_Type = parallaxAssembly.assembly.GetType("Parallax.ConfigLoader");
 				x_ConfigLoader_parallaxScaledBodies = parallaxConfigLoader_Type.GetField("parallaxScaledBodies", BindingFlags.Static | BindingFlags.Public);
