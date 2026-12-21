@@ -1486,7 +1486,7 @@ namespace SCANsat.SCAN_Map
 		{
 			shaded = lights = loading = false;
 			bool bound = mType == mapType.Visual
-				&& SCANmirageAtlas.Bind(compositeMaterial, body, targetWidth, mirageWindowFor(), wait, out shaded, out lights, out loading);
+				&& SCANmirageAtlas.BindVisual(compositeMaterial, body, targetWidth, mirageWindowFor(), wait, out shaded, out lights, out loading);
 			compositeMaterial.SetFloat("_MirageColor", bound ? 1f : 0f);
 			return bound;
 		}

@@ -47,8 +47,7 @@ namespace SCANsat.SCAN_Map
 		// What a body's readers report, taken once; null for a body Mirage does not texture. Maps only draw
 		// in flight and the tracking station, after Mirage has read its configs at the main menu.
 		static readonly Dictionary<CelestialBody, Layers> bodyLayers = new Dictionary<CelestialBody, Layers>();
-		// The same for height tiles (BindHeights); null: none the GPU can read
-		static readonly Dictionary<CelestialBody, Layers> bodyHeights = new Dictionary<CelestialBody, Layers>();
+
 		static Vector4[] basisU, basisV;
 		static bool basisMeasured, basisFailed;
 
@@ -197,6 +196,15 @@ namespace SCANsat.SCAN_Map
 			}
 		}
 
+		enum TextureType
+			{
+				Color = 0,
+				Height = 1,
+				Normal = 2,
+				Emissive = 3,
+				Total = 4
+			}
+
 		class Layer
 		{
 			internal string name;
@@ -209,12 +217,10 @@ namespace SCANsat.SCAN_Map
 		// lights where the body's own material draws them; or heights
 		class Layers
 		{
-			internal Layer[] planes;
-			internal bool heights;
-			internal int normalPlane = -1, lightPlane = -1;   // their planes; -1 for none
+			internal Layer[] planes = new Layer[(int)TextureType.Total];  // layer definitions - stored at index TextureType
 			internal Color lightColor;   // the body material's _EmissiveColor
 			internal float lightMode;    // and _EmissiveLightMode: -1 at night, 0 always, 1 by day
-			internal Layer primary { get { return planes[0]; } }
+			internal Layer primary { get { return planes[(int)TextureType.Color]; } }
 		}
 
 		// One layer's reader and its GPU copy
@@ -242,8 +248,7 @@ namespace SCANsat.SCAN_Map
 		readonly object owner;   // a window's map
 		int boundFrame;
 		readonly int tileSize, border, slotSize, columns, atlasSize;
-		readonly Plane[] planes;   // colour, then normals and night lights if the body has them (Layers)
-		readonly int normalPlane;   // -1: none
+		readonly Plane[] planes = new Plane[(int)TextureType.Total];   // index from TextureType
 		readonly Stopwatch clock = Stopwatch.StartNew();
 
 		readonly SlotState[] slotState;
@@ -281,7 +286,7 @@ namespace SCANsat.SCAN_Map
 		/// tiles asked for are still to land, so the caller should composite again. wait: block until they
 		/// have (a one-off render).
 		/// </summary>
-		internal static bool Bind(Material m, CelestialBody body, int targetWidth, Window window, bool wait, out bool shaded, out bool lights, out bool loading)
+		internal static bool BindVisual(Material m, CelestialBody body, int targetWidth, Window window, bool wait, out bool shaded, out bool lights, out bool loading)
 		{
 			shaded = false;
 			lights = false;
@@ -305,20 +310,22 @@ namespace SCANsat.SCAN_Map
 				}
 
 				plan(layers, neededLevel(targetWidth, layers), window, false, out int wholeLevel, out int detailLevel, out HashSet<int> detailTiles);
-				bindLayers(m, body, layers, wholeLevel, detailLevel, detailTiles, window, wait, out loading, out SCANmirageAtlas whole, out SCANmirageAtlas detail);
-				shaded = layers.normalPlane >= 0;
-				m.SetTexture("_MirageNormals", shaded ? whole.planes[layers.normalPlane].texture : null);
+				bindLayers(m, body, layers, false, wholeLevel, detailLevel, detailTiles, window, wait, out loading, out SCANmirageAtlas whole, out SCANmirageAtlas detail);
+
+				// Determine if normal textures are applied
+				shaded = layers.planes[(int)TextureType.Normal] != null;
+				m.SetTexture("_MirageNormals", shaded ? whole.planes[(int)TextureType.Normal].texture : null);
 				if (detail != null)
 				{
-					m.SetTexture("_MirageDetailNormals", shaded ? detail.planes[layers.normalPlane].texture : null);
+					m.SetTexture("_MirageDetailNormals", shaded ? detail.planes[(int)TextureType.Normal].texture : null);
 				}
 
 				// Night lights: the composite shader's pass 2, which SCANmap runs with the terminator on
-				lights = layers.lightPlane >= 0;
-				m.SetTexture("_MirageEmissive", lights ? whole.planes[layers.lightPlane].texture : null);
+				lights = layers.planes[(int)TextureType.Emissive] != null;
+				m.SetTexture("_MirageEmissive", lights ? whole.planes[(int)TextureType.Emissive].texture : null);
 				if (detail != null)
 				{
-					m.SetTexture("_MirageDetailEmissive", lights ? detail.planes[layers.lightPlane].texture : null);
+					m.SetTexture("_MirageDetailEmissive", lights ? detail.planes[(int)TextureType.Emissive].texture : null);
 				}
 
 				if (lights)
@@ -357,10 +364,10 @@ namespace SCANsat.SCAN_Map
 
 			try
 			{
-				if (!bodyHeights.TryGetValue(body, out Layers layers))
+				if (!bodyLayers.TryGetValue(body, out Layers layers))
 				{
-					layers = probeHeights(body);
-					bodyHeights[body] = layers;
+					layers = probe(body);
+					bodyLayers[body] = layers;
 				}
 
 				if (layers == null || level > layers.primary.maxLevel || 6 << level > SystemInfo.maxTextureSize
@@ -369,7 +376,7 @@ namespace SCANsat.SCAN_Map
 					return false;
 				}
 
-				bindLayers(m, body, layers, wholeLevel, detailLevel, detailTiles, window, false, out loading, out _, out _);
+				bindLayers(m, body, layers, true, wholeLevel, detailLevel, detailTiles, window, false, out loading, out _, out _);
 				m.SetFloat("_MirageHeightScale", (float)deformity);
 				m.SetFloat("_MirageHeightOffset", (float)offset);
 				return true;
@@ -460,7 +467,7 @@ namespace SCANsat.SCAN_Map
 
 		// The planned atlases - the whole body's, and a window's own over them - pumped, and their first plane
 		// bound with the slot geometry
-		static void bindLayers(Material m, CelestialBody body, Layers layers, int wholeLevel, int detailLevel, HashSet<int> detailTiles, Window window, bool wait,
+		static void bindLayers(Material m, CelestialBody body, Layers layers, bool bind_height, int wholeLevel, int detailLevel, HashSet<int> detailTiles, Window window, bool wait,
 			out bool loading, out SCANmirageAtlas whole, out SCANmirageAtlas detail)
 		{
 			detail = null;
@@ -485,7 +492,7 @@ namespace SCANsat.SCAN_Map
 
 			loading = !whole.Complete || (detail != null && !detail.Complete);
 
-			m.SetTexture("_MirageTiles", whole.planes[0].texture);
+			m.SetTexture("_MirageTiles", whole.planes[(int)(bind_height ? TextureType.Height : TextureType.Color)].texture);
 			m.SetTexture("_MirageIndirection", whole.indirection);
 			m.SetVectorArray("_MirageU", basisU);
 			m.SetVectorArray("_MirageV", basisV);
@@ -495,7 +502,7 @@ namespace SCANsat.SCAN_Map
 			m.SetFloat("_MirageDetail", detail != null ? 1f : 0f);
 			if (detail != null)
 			{
-				m.SetTexture("_MirageDetailTiles", detail.planes[0].texture);
+				m.SetTexture("_MirageDetailTiles", detail.planes[(int)(bind_height ? TextureType.Height : TextureType.Color)].texture);
 				m.SetTexture("_MirageDetailIndirection", detail.indirection);
 				m.SetFloat("_MirageDetailLevel", 1 << detail.level);
 				m.SetVector("_MirageDetailAtlas", new Vector4(detail.columns, 1f / detail.atlasSize, 0, 0));
@@ -516,7 +523,6 @@ namespace SCANsat.SCAN_Map
 			atlases.Clear();
 			failedBodies.Clear();
 			bodyLayers.Clear();
-			bodyHeights.Clear();
 		}
 
 		static bool measureBasis()
@@ -566,7 +572,7 @@ namespace SCANsat.SCAN_Map
 			for (int i = 0; i < atlases.Count; i++)
 			{
 				SCANmirageAtlas a = atlases[i];
-				if (a.body != body || a.heights != layers.heights || a.window != window || !ReferenceEquals(a.owner, owner))
+				if (a.body != body || a.window != window || !ReferenceEquals(a.owner, owner))
 				{
 					continue;
 				}
@@ -623,8 +629,25 @@ namespace SCANsat.SCAN_Map
 				return null;
 			}
 
-			// The shader reads normals the way Mirage stores them in BC5: east in red, north in green. Without
-			// them, Visual is still drawn, unshaded.
+			Layer height = probe(body, "Height", true);
+			if (height == null)
+			{
+				return null;
+			}
+
+			if ((TextureFormat)height.format != TextureFormat.R16 || !SystemInfo.SupportsTextureFormat(TextureFormat.R16)
+				|| (SystemInfo.copyTextureSupport & UnityEngine.Rendering.CopyTextureSupport.Basic) == 0)
+			{
+				Log.Error($"[{body.name}] Mirage heightmap tiles are {(TextureFormat)height.format}, which this graphics device cannot sample or copy. Altimetry uses the body's other sources from the CPU.");
+				return null;
+			}
+
+            Layers layers = new Layers();
+			layers.planes[(int)TextureType.Color] = color;
+			layers.planes[(int)TextureType.Height] = height;
+
+			// Normal maps used to add shading to Visual. The shader reads these tiles as BC5: east in red, north in green.
+			// Without them, Visual is still drawn, unshaded.
 			Layer normal = null;
 			try
 			{
@@ -642,20 +665,14 @@ namespace SCANsat.SCAN_Map
 				normal = null;
 			}
 
-			Layers layers = new Layers();
-			List<Layer> planes = new List<Layer> { color };
-			if (normal != null)
-			{
-				layers.normalPlane = planes.Count;
-				planes.Add(normal);
-			}
+			layers.planes[(int)TextureType.Normal] = normal;
 
-			// Night lights where the body's own material draws Mirage's emissive layer (Sol's Earth and Io), in its
-			// tint and light mode. One channel, in the colour tiles' slots: so only at their layout and full depth,
-			// or the plane would hold every map at a shallower level than its colour has.
-			if (lightsDrawn(body, out layers.lightColor, out layers.lightMode))
+            // Night lights where the body's own material draws Mirage's emissive layer (Sol's Earth and Io), in its
+            // tint and light mode. One channel, in the colour tiles' slots: so only at their layout and full depth,
+            // or the plane would hold every map at a shallower level than its colour has.
+			Layer light = null;
+            if (lightsDrawn(body, out layers.lightColor, out layers.lightMode))
 			{
-				Layer light = null;
 				try
 				{
 					light = probe(body, "Emissive", true);
@@ -675,14 +692,13 @@ namespace SCANsat.SCAN_Map
 
 				if (light != null)
 				{
-					layers.lightPlane = planes.Count;
-					planes.Add(light);
 					Log.Message($"[{body.name}] Mirage night lights: tint {layers.lightColor}, "
 						+ (layers.lightMode < -0.5f ? "at night" : layers.lightMode > 0.5f ? "by day" : "always"));
 				}
 			}
 
-			layers.planes = planes.ToArray();
+			layers.planes[(int)TextureType.Emissive] = light;
+
 			return layers;
 		}
 
@@ -707,26 +723,6 @@ namespace SCANsat.SCAN_Map
 			}
 
 			return true;
-		}
-
-		// Height tiles the shader can read: 16-bit fractions of the PQSMod's span, read texel by texel (the
-		// height pass filters them itself, as Mirage's CPU sample does)
-		static Layers probeHeights(CelestialBody body)
-		{
-			Layer height = probe(body, "Height", true);
-			if (height == null)
-			{
-				return null;
-			}
-
-			if ((TextureFormat)height.format != TextureFormat.R16 || !SystemInfo.SupportsTextureFormat(TextureFormat.R16)
-				|| (SystemInfo.copyTextureSupport & UnityEngine.Rendering.CopyTextureSupport.Basic) == 0)
-			{
-				Log.Warning($"[{body.name}] Mirage height tiles are {(TextureFormat)height.format}, which the GPU path does not read here; heights are sampled on the CPU");
-				return null;
-			}
-
-			return new Layers { planes = new[] { height }, heights = true };
 		}
 
 		// A layer's reader, and one of its level-0 tiles read to check that it is the size its layout says:
@@ -765,20 +761,11 @@ namespace SCANsat.SCAN_Map
 		// tiles - within the archive's depth
 		static int neededLevel(int targetWidth, Layers layers)
 		{
-			double tiles = targetWidth / 4.0 / layers.primary.tileSize;
-			int level = tiles <= 1 ? 0 : (int)Math.Ceiling(Math.Log(tiles, 2));
-			foreach (Layer layer in layers.planes)
-			{
-				level = Math.Min(level, layer.maxLevel);
-			}
+			// Level is either 0 or set to where one map pixel is at least 2 texels
+			int level = Math.Max(targetWidth / (layers.primary.tileSize - 2 * layers.primary.border) + 2, 0);
+			int max_level = SystemInfo.maxTextureSize <= 0 ? 0 : (int)Math.Log(SystemInfo.maxTextureSize / 6, 2);
 
-			// The indirection has a texel per tile of the level, six faces tall
-			while (level > 0 && 6 << level > SystemInfo.maxTextureSize)
-			{
-				level--;
-			}
-
-			return level;
+			return Math.Min(level, max_level);
 		}
 
 		// The deepest level the whole body fits the budget at
@@ -812,6 +799,7 @@ namespace SCANsat.SCAN_Map
 				case TextureFormat.BC7:
 				case TextureFormat.DXT5:
 				case TextureFormat.R8:
+					return (long)slotSize * slotSize;
 				case TextureFormat.Alpha8:
 					return (long)slotSize * slotSize;
 				case TextureFormat.R16:
@@ -827,8 +815,6 @@ namespace SCANsat.SCAN_Map
 			this.level = level;
 			this.owner = owner;
 			window = owner != null;
-			heights = layers.heights;
-			normalPlane = layers.normalPlane;
 			tileSize = layers.primary.tileSize;
 			border = layers.primary.border;
 			slotSize = tileSize + 2 * border;
@@ -840,15 +826,22 @@ namespace SCANsat.SCAN_Map
 			slotTile = new int[slots];
 			slotWanted = new int[slots];
 
-			List<Plane> made = new List<Plane>(2);
+			Plane[] made = new Plane[(int)TextureType.Total];
 			try
 			{
-				foreach (Layer layer in layers.planes)
+				for (int i = 0; i < (int)TextureType.Total; i++)
 				{
-					Plane p = new Plane { layer = layer };
-					made.Add(p);
-					p.source = SCANmirage.CreateTileSource(body, layer.name, layer.linear, out _, out _, out _, out _);
-					if (p.source == null)
+					Layer layer = layers.planes[i];
+					if (layer == null)
+					{
+						continue;
+					}
+                    Plane p = new Plane
+                    {
+                        layer = layer,
+                        source = SCANmirage.CreateTileSource(body, layer.name, layer.linear, out _, out _, out _, out _)
+                    };
+                    if (p.source == null)
 					{
 						throw new InvalidOperationException("Mirage " + layer.name + " reader for " + body.name + " went away");
 					}
@@ -864,6 +857,7 @@ namespace SCANsat.SCAN_Map
 					};
 					p.texture.Apply(false, true);
 					p.staging = new Texture2D(slotSize, slotSize, format, false, layer.linear);
+					made[i] = p;
 				}
 			}
 			catch
@@ -877,7 +871,7 @@ namespace SCANsat.SCAN_Map
 				throw;
 			}
 
-			planes = made.ToArray();
+			planes = made;
 			try
 			{
 				start(slots);
@@ -1199,10 +1193,13 @@ namespace SCANsat.SCAN_Map
 
 			try
 			{
-				for (int i = 0; i < planes.Length; i++)
+				int idx = 0;
+				for (int i = 0; i < (int)TextureType.Total; i++)
 				{
 					Plane p = planes[i];
-					byte[] data = SCANmirage.TileBytes(job.reads[i], out int tileFormat);
+					if (p == null) {continue;}
+					byte[] data = SCANmirage.TileBytes(job.reads[idx], out int tileFormat);
+					idx ++;  // Ensure job reads are sequential and not tied to TextureType
 					NativeArray<byte> raw = p.staging.GetRawTextureData<byte>();
 					if (data == null || tileFormat != p.layer.format || data.Length != raw.Length)
 					{
@@ -1212,7 +1209,7 @@ namespace SCANsat.SCAN_Map
 							continue;
 						}
 
-						data = i == normalPlane ? flatBC5(raw.Length) : dark(raw.Length);   // night lights: none
+						data = (i == (int)TextureType.Normal) ? flatBC5(raw.Length) : dark(raw.Length);   // night lights: none
 					}
 
 					NativeArray<byte>.Copy(data, raw, raw.Length);
