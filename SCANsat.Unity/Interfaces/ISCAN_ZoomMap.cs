@@ -135,6 +135,8 @@ namespace SCANsat.Unity.Interfaces
 
 		void SetMJWaypoint(Vector2 pos);
 
+		// A click on the map image at pos (a local point of it). Only the middle button acts: recentring there.
+		// Left and right clicks used to zoom out / in at the point; the smooth pan and wheel controls replaced them.
 		void ClickMap(int button, Vector2 pos);
 
 		// Right-drag pan: the ground point under anchorLocal at PanStart stays pinned to it while the

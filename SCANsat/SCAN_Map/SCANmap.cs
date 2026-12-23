@@ -1467,6 +1467,19 @@ namespace SCANsat.SCAN_Map
 			compositeMaterial.SetFloat("_MapMode", (float)(int)mType);
 			setModeUniforms();
 
+			// Slope and Biome on a Mirage body read their data from pass 1's per-pixel output rendered for this
+			// frame instead of the window's CPU caches, so a gesture re-colours at once (renderLiveHeights). The
+			// binding replaces _ElevationTex after setModeUniforms has set it: Slope's five taps and Biome's
+			// underlay read .r from it unchanged, and _LiveBiome points the index reads at its .b channel.
+			bool liveData = renderLiveHeights(out bool liveLoading);
+			lastCompositeMirageLoading |= liveLoading;   // tiles still landing: re-composite as they do for Altimetry
+			if (liveData)
+			{
+				compositeMaterial.SetTexture("_ElevationTex", heightTex);
+			}
+
+			compositeMaterial.SetFloat("_LiveBiome", liveData && mType == mapType.Biome ? 1f : 0f);
+
 			// Re-compositing each frame with a new reveal fraction animates the RawImage - already pointed
 			// at visualRenderTex - in place. A source without a sweep (the planet overlay) composites once,
 			// fully revealed, when its build is done.
@@ -2867,6 +2880,85 @@ namespace SCANsat.SCAN_Map
 			return heightMaterial.passCount > 1;   // a shader bundle from before the height pass has one
 		}
 
+		// Slope and Biome on a Mirage body draw their data from pass 1's per-pixel output rendered for this
+		// frame - heights in .r, the biome index fraction in .b - bound as _ElevationTex by composite() instead of
+		// the window's CPU-composited textures: every composite re-reads them at the new offsets and scale, so a
+		// gesture tracks the pointer with no re-sample and no settle, exactly as Altimetry's live heights do. The
+		// bind shares the readback pass's atlas and window (same Layers, same level key), displayOnly planning at
+		// the best level the slots hold; tiles still landing stand in at the whole-body level and report loading,
+		// so refreshView holds the pass open until they have. False - and the CPU textures stand for this frame -
+		// when there are no height tiles to read, GPU heights are off, Biome has no biome map to look up (pass 1
+		// would write index 0 into every pixel's .b), or a readback is in flight: re-blitting into heightTex while
+		// AsyncGPUReadback owns it would corrupt the cache fill.
+		private bool renderLiveHeights(out bool loading)
+		{
+			loading = false;
+
+			if (!GpuHeightsAllowed || !SCANmirage.IsMirageBody(body) || profile.GeographicCache
+				|| (mType != mapType.Slope && mType != mapType.Biome))
+			{
+				return false;
+			}
+
+			if (mType == mapType.Biome && !gpuBiomes)
+			{
+				return false;
+			}
+
+			Shader shader = SCAN_UI_Loader.VisualCompositeShader;
+
+			if (shader == null || !SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBFloat))
+			{
+				return false;
+			}
+
+			if (heightMaterial == null || heightMaterial.shader != shader)
+			{
+				if (heightMaterial != null) { UnityEngine.Object.Destroy(heightMaterial); }
+				heightMaterial = new Material(shader);
+			}
+
+			// A shader bundle from before the height pass has one; a readback in flight owns heightTex.
+			if (heightMaterial.passCount < 2 || gpuHeights == GpuHeights.Binding || gpuHeights == GpuHeights.Reading)
+			{
+				return false;
+			}
+
+			if (!SCANmirageAtlas.BindHeights(heightMaterial, body, mirageSampleLevel(), mirageWindowFor(), out loading, true))
+			{
+				loading = false;
+				return false;
+			}
+
+			if (heightTex == null || heightTex.width != mapwidth || heightTex.height != mapheight)
+			{
+				if (heightTex != null) { heightTex.Release(); UnityEngine.Object.Destroy(heightTex); }
+				heightTex = new RenderTexture(mapwidth, mapheight, 0, RenderTextureFormat.ARGBFloat, RenderTextureReadWrite.Linear)
+				{
+					filterMode = FilterMode.Point,
+					wrapMode = TextureWrapMode.Clamp,
+				};
+				heightTex.Create();
+			}
+
+			updateCoverageFlags();
+			heightMaterial.SetTexture("_CoverageFlags", coverageFlags);
+			heightMaterial.SetFloat("_MapWidth", mapwidth);
+			heightMaterial.SetFloat("_MapHeight", mapheight);
+			heightMaterial.SetFloat("_MapScale", (float)mapscale);
+			heightMaterial.SetFloat("_LonOffset", (float)lon_offset);
+			heightMaterial.SetFloat("_LatOffset", (float)lat_offset);
+			heightMaterial.SetFloat("_Projection", (float)(int)projection);
+			heightMaterial.SetFloat("_CenteredLon", (float)centeredLong);
+			heightMaterial.SetFloat("_CenteredLat", (float)centeredLat);
+			heightMaterial.SetFloat("_PixelSpace", profile.GeographicCache ? 0f : 1f);
+			// The tables and the ortho basis follow the view: every pan step rebuilds them, as the readback's own
+			// bind does once per pass.
+			setHeightCoordinates();
+			Graphics.Blit(null, heightTex, heightMaterial, 1);
+
+			return true;
+		}
 		// One frame of the GPU height pass. True once the heights are in big_heightmap, or once it has handed
 		// them back to the CPU (Off): no height tiles the GPU can read, or not at the level the CPU would sample.
 		private bool pumpGpuHeights(long start, long budget)

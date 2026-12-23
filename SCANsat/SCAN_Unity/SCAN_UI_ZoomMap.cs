@@ -2548,43 +2548,26 @@ namespace SCANsat.SCAN_Unity
 			data.addToWaypoints(w);
 		}
 
+		// Left click used to zoom out and right click to zoom in at the clicked point; a modifier-keyed
+		// right click only re-centred. Right-drag panning and wheel zooming replaced them, so those clicks
+		// are gone - a stray press must not jump or re-sample the view any more. Middle click still recentres
+		// on the point under it: the one deliberate navigation click left here. (PointerEventData numbering:
+		// 0 left, 1 right, 2 middle.)
 		public void ClickMap(int button, Vector2 pos)
 		{
-			Vector2d mapPos = MousePosition(pos);
-
-			switch (button)
+			if (button != 2)
 			{
-				case 0:
-					spotmap.MapScale = spotmap.MapScale / 1.25f;
-
-					if (spotmap.MapScale < minZoom)
-					{
-						spotmap.MapScale = minZoom;
-					}
-
-					resetMap(mapPos.y, mapPos.x, true);
-					break;
-				case 1:
-					if (GameSettings.MODIFIER_KEY.GetKey())
-					{
-						resetMap(mapPos.y, mapPos.x, true);
-					}
-					else
-					{
-						spotmap.MapScale = spotmap.MapScale * 1.25f;
-
-						if (spotmap.MapScale > maxZoom)
-						{
-							spotmap.MapScale = maxZoom;
-						}
-
-						resetMap(mapPos.y, mapPos.x, true);
-					}
-					break;
-				case 2:
-					resetMap(mapPos.y, mapPos.x, true);
-					break;
+				return;
 			}
+		
+			Vector2d mapPos = MousePosition(pos);
+		
+			if (mapPos.x < -180 || mapPos.x > 180 || mapPos.y < -90 || mapPos.y > 90)
+			{
+				return;
+			}
+		
+			resetMap(mapPos.y, mapPos.x, true);
 		}
 
 		public void ResetPosition()

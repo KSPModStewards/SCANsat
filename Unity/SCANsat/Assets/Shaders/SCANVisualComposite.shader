@@ -45,6 +45,7 @@ Shader "Hidden/SCANsat/VisualComposite"
 		_HasSource ("Has Visual Source", Float) = 1
 		_MirageColor ("Visual From Mirage Tiles", Float) = 0
 		_HeightMirage ("Live Height From Mirage Tiles (Altimetry)", Float) = 0
+		_LiveBiome ("Live Biome Index From The Height Pass", Float) = 0
 		_MirageTiles ("Mirage Colour Tiles", 2D) = "gray" {}
 		_MirageNormals ("Mirage Normal Tiles", 2D) = "gray" {}
 		_MirageIndirection ("Mirage Tile Slots", 2D) = "black" {}
@@ -105,6 +106,11 @@ Shader "Hidden/SCANsat/VisualComposite"
 			// the same samplers as Visual's colour (SCANmap.composite binds them per mode). No new sampler:
 			// the map pass already references these for its Visual branch.
 			float _HeightMirage;
+			// 1: Biome reads its index from pass 1's per-pixel output, which SCANmap.composite renders for this
+			// frame and binds as _ElevationTex (the index fraction rides its .b channel), so a gesture re-colours
+			// at once. Slope needs no flag - it already reads _ElevationTex.r, live the same way. No new sampler:
+			// both ride textures pass 0 already references.
+			float _LiveBiome;
 			sampler2D _MirageTiles;       // colour, bilinear: a slot's border keeps the filter seamless across tiles
 			sampler2D _MirageNormals;     // normals in the same slots, BC5: r = 0.5 - 0.5 east, g = 0.5 - 0.5 north. Bound when _HasNormal
 			sampler2D _MirageIndirection; // per tile of the level, point-sampled at (tx, face * n + ty): rg = slot column and row / 255, a = 1 once landed
@@ -730,7 +736,16 @@ Shader "Hidden/SCANsat/VisualComposite"
 				{
 					if (covHas(cov, 3.0))
 					{
-						float bIdx = tex2D(_BiomeIndexTex, dUV).r;
+						// _LiveBiome: SCANmap.composite rendered pass 1's per-pixel output for this frame and bound it
+						// as _ElevationTex - the biome index fraction rides its .b channel, looked up from the body's
+						// biome map at each pixel's own lon/lat - so a gesture re-colours with no CPU cache and no
+						// settle. Otherwise the window's biome index texture as before. The underlay below reads
+						// _ElevationTex.r either way, which is live too once bound to that output.
+						float bIdx;
+						if (_LiveBiome > 0.5)
+							bIdx = tex2D(_ElevationTex, dUV).b;
+						else
+							bIdx = tex2D(_BiomeIndexTex, dUV).r;
 						float2 tx = float2(1.0 / _MapWidth, 1.0 / _MapHeight);
 						// Border: differs from the SCREEN pixel to the left or the row below (the CPU's mapline
 						// compare), each read through the same addressing rule as this pixel, so the border is one
@@ -739,8 +754,17 @@ Shader "Hidden/SCANsat/VisualComposite"
 						float2 uvL, uvD;
 						float onL = dataUVAt(pixUV - float2(tx.x, 0), uvL);
 						float onD = dataUVAt(pixUV - float2(0, tx.y), uvD);
-						float bL = onL > 0.5 ? tex2D(_BiomeIndexTex, uvL).r : bIdx;
-						float bD = onD > 0.5 ? tex2D(_BiomeIndexTex, uvD).r : bIdx;
+						float bL, bD;
+						if (_LiveBiome > 0.5)
+						{
+							bL = onL > 0.5 ? tex2D(_ElevationTex, uvL).b : bIdx;
+							bD = onD > 0.5 ? tex2D(_ElevationTex, uvD).b : bIdx;
+						}
+						else
+						{
+							bL = onL > 0.5 ? tex2D(_BiomeIndexTex, uvL).r : bIdx;
+							bD = onD > 0.5 ? tex2D(_BiomeIndexTex, uvD).r : bIdx;
+						}
 						// A float flag, not a bool: keep boolean results out of anything FXC can fold into a
 						// movc (see unproject).
 						float edge = (abs(bIdx - bL) > 0.0001 || abs(bIdx - bD) > 0.0001) ? 1.0 : 0.0;

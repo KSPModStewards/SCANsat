@@ -3,7 +3,9 @@
 ## Unreleased
 
 * Pan / Zoom control in Zoom map with right click / scroll respectively. Still buggy, and requires updating to actually use altimetry fields and such.
-* Altimetry on Mirage bodies reads its heights live from the body's height tiles at composite time: pan and zoom re-colour at once instead of waiting for the settled pass's re-sample, with unlanded tiles standing in at the whole-body level. Slope and Biome keep the built elevation texture until their own live paths land.
+* Altimetry on Mirage bodies reads its heights live from the body's height tiles at composite time: pan and zoom re-colour at once instead of waiting for the settled pass's re-sample, with unlanded tiles standing in at the whole-body level.
+* Slope and Biome on Mirage bodies draw from the same live source: the height pass's per-pixel output - heights in red, the biome index fraction in blue - is rendered for every composite frame and bound as the data texture, so both modes track a pan or wheel zoom with no re-sample and no settle. The CPU caches still fill behind them for the palette range, the legend and every other source.
+* Zoom map clicks no longer jump the view: left click used to zoom out and right click to zoom in at the clicked point; right-drag panning and wheel zooming replaced them. Middle click still recentres on the clicked point.
 
 ## 22.1 - 2026/10/12
 
