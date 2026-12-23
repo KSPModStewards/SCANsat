@@ -30,6 +30,9 @@ Shader "Hidden/EdgeDetectColors" {
 	uniform float4 _MainTex_TexelSize;
 
 	sampler2D _CameraDepthNormalsTexture;   // bound by SCANEdgeDetect's DepthNormals camera flag
+	// Properties alone do not declare the identifier in HLSL: 10015ddc dropped this line and the
+	// shader stopped compiling, so frag's tex2D(_RampTex, remap) had nothing to bind.
+	sampler2D _RampTex;
 
 	// The anomaly camera never tuned these, so they are hard-coded (they were material properties
 	// once; setting them did nothing). Sample distance scales the vertex offsets; the two weights

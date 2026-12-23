@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
@@ -350,8 +350,11 @@ namespace SCANsat.SCAN_Map
 		/// _MirageHeightOffset, the PQSMod's span (SCANmirage.TryGetHeightScale). False, with nothing read,
 		/// when the GPU cannot read that level for this map - no height tiles it can sample, a level deeper
 		/// than the tiles it has, or more of them than an atlas holds: the caller samples on the CPU.
+		/// displayOnly binds for DRAWING rather than for the readback pass: plan() takes the best level the
+		/// slots hold (hold-level and look-ahead included) instead of insisting on the exact one, so a map can
+		/// show heights while deeper tiles stream in. The uniforms - slot geometry, span rescale - are identical.
 		/// </summary>
-		internal static bool BindHeights(Material m, CelestialBody body, int level, Window window, out bool loading)
+		internal static bool BindHeights(Material m, CelestialBody body, int level, Window window, out bool loading, bool displayOnly = false)
 		{
 			loading = false;
 			string key = body == null ? null : body.name + "/height";
@@ -369,8 +372,14 @@ namespace SCANsat.SCAN_Map
 					bodyLayers[body] = layers;
 				}
 
-				if (layers == null || level > layers.primary.maxLevel || 6 << level > SystemInfo.maxTextureSize
-					|| !plan(layers, level, window, true, out int wholeLevel, out int detailLevel, out HashSet<int> detailTiles))
+				// A display bind takes the deepest level the tiles allow; the readback keeps its exact-level guard.
+			if (displayOnly && layers != null)
+			{
+				level = Math.Min(level, layers.primary.maxLevel);
+			}
+
+			if (layers == null || level > layers.primary.maxLevel || 6 << level > SystemInfo.maxTextureSize
+					|| !plan(layers, level, window, !displayOnly, out int wholeLevel, out int detailLevel, out HashSet<int> detailTiles))
 				{
 					return false;
 				}

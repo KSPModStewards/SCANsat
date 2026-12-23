@@ -1,8 +1,9 @@
-# SCANsat Changelog
+﻿# SCANsat Changelog
 
 ## Unreleased
 
 * Pan / Zoom control in Zoom map with right click / scroll respectively. Still buggy, and requires updating to actually use altimetry fields and such.
+* Altimetry on Mirage bodies reads its heights live from the body's height tiles at composite time: pan and zoom re-colour at once instead of waiting for the settled pass's re-sample, with unlanded tiles standing in at the whole-body level. Slope and Biome keep the built elevation texture until their own live paths land.
 
 ## 22.1 - 2026/10/12
 

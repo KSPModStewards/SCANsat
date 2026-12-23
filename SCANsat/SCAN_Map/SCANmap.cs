@@ -1,4 +1,4 @@
-#region license
+﻿#region license
 /*
  * [Scientific Committee on Advanced Navigation]
  * 			S.C.A.N. Satellite
@@ -1377,7 +1377,21 @@ namespace SCANsat.SCAN_Map
 			// Parallax's scaled shader a reload of its textures on every composite of the pass: Parallax
 			// unloads an off-screen body's at once, ~200 ms a frame on Sol's Venus.
 			bool mirage = bindMirage(visualTargetWidth(), false, out bool mirageShaded, out bool mirageLights, out bool mirageLoading);
-			lastCompositeMirageLoading = mirageLoading;   // refreshView holds the pass open while tiles stream in for a moved view
+
+			// Altimetry on a Mirage body draws its heights live from the body's height tiles (the shader's
+			// mirageHeight) instead of the window's elevation texture: every composite - including a gesture's
+			// refreshView - re-reads them at the new offsets, so the map tracks the pointer with no re-sample and
+			// no settle. The bind shares the readback pass's atlas and window (same Layers, same level key),
+			// displayOnly planning at the best level the slots hold; tiles still landing stand in at the whole-body
+			// level and hold the pass open like Visual's do. The readback itself is untouched - it still fills the
+			// height cache for the palette range, the legend, Slope and Biome's underlay. Every other mode leaves
+			// _HeightMirage at 0 and reads _ElevationTex as before.
+			bool heightLoading = false;
+			bool heightMirage = mType == mapType.Altimetry && SCANmirage.IsMirageBody(body) && !profile.GeographicCache
+				&& SCANmirageAtlas.BindHeights(compositeMaterial, body, mirageSampleLevel(), mirageWindowFor(), out heightLoading, true);
+			compositeMaterial.SetFloat("_HeightMirage", heightMirage ? 1f : 0f);
+
+			lastCompositeMirageLoading = mirageLoading || heightLoading;   // refreshView holds the pass open while tiles stream in for a moved view
 			if (!mirage && mType == mapType.Visual)
 			{
 				SCANcontroller.controller.getVisualSource(body, visualTargetWidth(), out colorTex, out normalTex, out normalYChannel, out gasRamp, out _);

@@ -208,12 +208,24 @@ namespace SCANsat.Unity.Unity
 			// gesture itself OnDrag and OnScroll keep them current.
 			if (wasInteracting != zoomInterface.Interacting)
 			{
-				wasInteracting = zoomInterface.Interacting;
+				bool interacting = zoomInterface.Interacting;
 
-				if (!wasInteracting)
+				wasInteracting = interacting;
+
+				if (!interacting)
 				{
 					ResetText();
+
+					UpdateDynamicIconPositions();   // one last slide at the settled view
 				}
+			}
+
+			// While a gesture is under way - and until it settles - the map moves beneath these labels with no
+			// RefreshIcons event to follow: slide them onto their live positions every frame so flags, anomalies,
+			// ROCs and waypoints track the view instead of snapping into place once it stops.
+			if (zoomInterface.Interacting)
+			{
+				UpdateDynamicIconPositions();
 			}
 			if (vesselLabel != null)
 			{
@@ -1179,6 +1191,100 @@ namespace SCANsat.Unity.Unity
 			}
 
 			SetVesselIcon(zoomInterface.VesselInfo);
+		}
+
+		// A pan or wheel gesture moves the view without a pass restart, so no RefreshIcons event follows it:
+		// these labels would hold their pre-gesture anchoredPositions until some later toggle rebuilt them.
+		// While the logic layer reports itself interacting - and once more on the frame it settles - re-query
+		// the same info lists (their positions come from the live projection) and slide the existing labels onto
+		// them. Nothing is created or destroyed here: a list whose membership changed mid-gesture is skipped,
+		// and the next full RefreshIcons reconciles it.
+		private void UpdateDynamicIconPositions()
+		{
+			if (zoomInterface == null)
+			{
+				return;
+			}
+
+			if (zoomInterface.IconsToggle)
+			{
+				UpdateFlagPositions(zoomInterface.FlagInfoList);
+
+				UpdateAnomalyPositions(zoomInterface.AnomalyInfoList);
+
+				UpdateROCPositions(zoomInterface.ROCInfoList);
+
+				if (zoomInterface.ShowWaypoint)
+				{
+					UpdateWaypointPositions(zoomInterface.WaypointInfoList);
+				}
+			}
+		}
+
+		private void UpdateFlagPositions(IList<MapLabelInfo> flags)
+		{
+			if (flags == null || flags.Count != flagLabels.Count)
+			{
+				return;   // membership changed under the gesture: leave it to the next RefreshIcons
+			}
+
+			for (int i = 0; i < flags.Count; i++)
+			{
+				flagLabels[i].UpdatePositionActivation(flags[i]);
+			}
+		}
+
+		private void UpdateAnomalyPositions(Dictionary<string, MapLabelInfo> anomalies)
+		{
+			if (anomalies == null)
+			{
+				return;
+			}
+
+			for (int i = 0; i < anomalyLabels.Count; i++)
+			{
+				SCAN_MapLabel label = anomalyLabels[i];
+
+				MapLabelInfo info;
+
+				if (label != null && !string.IsNullOrEmpty(label.StringID) && anomalies.TryGetValue(label.StringID, out info))
+				{
+					label.UpdatePositionActivation(info);
+				}
+			}
+		}
+
+		private void UpdateROCPositions(IList<MapLabelInfo> rocs)
+		{
+			if (rocs == null || rocs.Count != rocLabels.Count)
+			{
+				return;   // membership changed under the gesture: leave it to the next RefreshIcons
+			}
+
+			for (int i = 0; i < rocs.Count; i++)
+			{
+				rocLabels[i].UpdatePositionActivation(rocs[i]);
+			}
+		}
+
+		private void UpdateWaypointPositions(Dictionary<int, MapLabelInfo> waypoints)
+		{
+			if (waypoints == null)
+			{
+				return;
+			}
+
+			for (int i = 0; i < waypointLabels.Count; i++)
+			{
+				SCAN_MapLabel label = waypointLabels[i];
+
+				MapLabelInfo info;
+
+				if (label != null && waypoints.TryGetValue(label.IntID, out info))
+				{
+					label.UpdatePositionActivation(info);
+				}
+			}
 		}
 
 		private void ResetText()

@@ -1,4 +1,4 @@
-// SCANsat map compositing on the GPU (all modes).
+﻿// SCANsat map compositing on the GPU (all modes).
 //
 // A full-screen Blit shader that reproduces SCANmap.getPartialMap on the GPU. Originally the
 // Visual mode only (so SCANsat no longer needs a CPU-readable copy of each body's ScaledSpace
@@ -44,6 +44,7 @@ Shader "Hidden/SCANsat/VisualComposite"
 		_RowMax ("Row Max", Float) = 1000000
 		_HasSource ("Has Visual Source", Float) = 1
 		_MirageColor ("Visual From Mirage Tiles", Float) = 0
+		_HeightMirage ("Live Height From Mirage Tiles (Altimetry)", Float) = 0
 		_MirageTiles ("Mirage Colour Tiles", 2D) = "gray" {}
 		_MirageNormals ("Mirage Normal Tiles", 2D) = "gray" {}
 		_MirageIndirection ("Mirage Tile Slots", 2D) = "black" {}
@@ -100,6 +101,10 @@ Shader "Hidden/SCANsat/VisualComposite"
 			// Visual from a Mirage body's colour tiles instead of _ScaledColor (SCANmirageAtlas): one cube
 			// level of the whole body in an atlas of slots (a tile and its border), level 0's six in slots 0-5.
 			float _MirageColor;           // 1: Visual samples the Mirage atlases (mirageUV)
+			// 1: Altimetry reads its heights live from the body's height tiles through mirageHeight, bound in
+			// the same samplers as Visual's colour (SCANmap.composite binds them per mode). No new sampler:
+			// the map pass already references these for its Visual branch.
+			float _HeightMirage;
 			sampler2D _MirageTiles;       // colour, bilinear: a slot's border keeps the filter seamless across tiles
 			sampler2D _MirageNormals;     // normals in the same slots, BC5: r = 0.5 - 0.5 east, g = 0.5 - 0.5 north. Bound when _HasNormal
 			sampler2D _MirageIndirection; // per tile of the level, point-sampled at (tx, face * n + ty): rg = slot column and row / 255, a = 1 once landed
@@ -638,7 +643,25 @@ Shader "Hidden/SCANsat/VisualComposite"
 				{
 					if (covHas(cov, 0.0) || covHas(cov, 1.0))
 					{
-						float elev = tex2D(_ElevationTex, dUV).r;
+						// A Mirage body's Altimetry reads its heights live from the height tiles (SCANmap.composite
+						// binds them and sets _HeightMirage), not from the window's elevation texture: every composite -
+						// including a gesture's refreshView - re-reads at the new offsets, so the map tracks the pointer
+						// with no re-sample and no settle. The metres are the same PQS span rescale pass 1 applies to
+						// this function; xTie -1 locates as mirageUV does for colour, and a tile still landing stands in
+						// at the whole-body level. Every other source - and Slope, and Biome's underlay - reads
+						// _ElevationTex as before.
+						float elev;
+						if (_HeightMirage > 0.5)
+						{
+							float rlat = lat * DEG2RAD;
+							float rlon = lon * DEG2RAD;
+							float3 d = float3(cos(rlat) * cos(rlon), sin(rlat), cos(rlat) * sin(rlon));
+							elev = _MirageHeightOffset + _MirageHeightScale * mirageHeight(d, -1.0);
+						}
+						else
+						{
+							elev = tex2D(_ElevationTex, dUV).r;
+						}
 						float t = _TerrainRange > 0.0 ? saturate((elev - _TerrainMin) / _TerrainRange) : 0.5;
 						// HiRes -> colour ramp; LoRes-only -> grey ramp (matches CPU nowColor).
 						col = covHas(cov, 1.0) ? tex2D(_PaletteLUT, float2(t, 0.5)) : tex2D(_PaletteGreyLUT, float2(t, 0.5));
