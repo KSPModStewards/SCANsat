@@ -629,10 +629,6 @@ namespace SCANsat.SCAN_Reflection
 			}
 
 			layerOrder.Add(mb);
-			while (layerOrder.Count > MaxLayers)
-			{
-				release(layerOrder[0]);
-			}
 
 			// An evicted layer is rebuilt on demand; report each body once.
 			if (!mb.logged)

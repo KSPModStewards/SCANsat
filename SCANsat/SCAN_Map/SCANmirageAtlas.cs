@@ -196,15 +196,6 @@ namespace SCANsat.SCAN_Map
 			}
 		}
 
-		enum TextureType
-			{
-				Color = 0,
-				Height = 1,
-				Normal = 2,
-				Emissive = 3,
-				Total = 4
-			}
-
 		class Layer
 		{
 			internal string name;

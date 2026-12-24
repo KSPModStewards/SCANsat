@@ -34,7 +34,7 @@ namespace SCANsat.SCAN_Map
 				useCustomRange = true;   // the pre-pass fills the values in before the first row is revealed
 			}
 			pqs = SCANUtil.isValidPQSTerrain(body);
-			biomeMap = body.BiomeMap != null;
+			biomeMap = biomeTexture(body);
 			data = SCANUtil.getData(body);
 			if (data == null)
 			{
@@ -741,7 +741,7 @@ namespace SCANsat.SCAN_Map
 			// baseNone: the resource-only planet overlay, which resetMap leaves with nothing to build.
 			bool wantElev = !baseNone && pqs
 				&& (mType == mapType.Altimetry || mType == mapType.Slope || (mType == mapType.Biome && profile.BiomeUnderlay));
-			bool wantBiome = !baseNone && biomeMap && mType == mapType.Biome;
+			bool wantBiome = !baseNone && biomeMap != null && mType == mapType.Biome;
 
 			if (wantElev && (big_heightmap == null || big_heightmap.GetLength(0) != mapwidth || big_heightmap.GetLength(1) != mapheight))
 			{
@@ -878,7 +878,7 @@ namespace SCANsat.SCAN_Map
 		private SCANmapLegend mapLegend;
 		private int mapstep; // all refs are below
 		private bool pqs;
-		private bool biomeMap;
+		private Texture2D biomeMap;
 		private float customMin;
 		private float customMax;
 		private float customRange;
@@ -906,8 +906,8 @@ namespace SCANsat.SCAN_Map
 			private Texture2D resourceTex;
 			private Texture2D paletteLUT;
 			private Texture2D paletteGreyLUT;   // LoRes-only altimetry grey ramp
-			private Texture2D biomeLUT;         // stock biome mapColors
-			private int biomeLUTCount;          // how many entries it holds; also the shader's _BiomeCount
+			private Texture2D biomeLUT;         // biome mapColors
+			private int biomeLUTCount;          // how many entries it holds; also added to the shader _BiomeMapSize
 			private CacheKey biomeLUTKey;       // the body and biome count it was baked for
 			private float[,] biome_indexmap;
 			private bool[] biomeRowCached;   // biome_indexmap row y is fully sampled for the current body / size / projection
@@ -1006,7 +1006,7 @@ namespace SCANsat.SCAN_Map
 
 			SCANcontroller.controller.loadPQS(body, mSource);
 			pqs = SCANUtil.isValidPQSTerrain(body);
-			biomeMap = body.BiomeMap != null;
+			biomeMap = biomeTexture(body);
 
 			// The height and biome-index caches are per body: terrain and biomes do not change at
 			// runtime, and new coverage is picked up per pixel by the "unsampled" checks. So they
@@ -1227,9 +1227,7 @@ namespace SCANsat.SCAN_Map
 					if (wantsGpuHeights())
 					{
 						gpuHeights = GpuHeights.Binding;
-						gpuBiomes = mType == mapType.Biome && biomeMap && biome_indexmap != null && biomeRowCached != null
-							&& biome_indexmap.GetLength(0) == mapwidth && biome_indexmap.GetLength(1) == mapheight
-							&& biomeRowCached.Length == mapheight && biomeTexture(body) != null;
+						gpuBiomes = mType == mapType.Biome && biomeMap != null;
 					}
 				}
 			}
@@ -1827,6 +1825,21 @@ namespace SCANsat.SCAN_Map
 			return rt;
 		}
 
+		private void applyBiomeToMaterial(Material mat)
+		{
+			// Get biomes from Kopernicus's biome map texture
+			mat.SetTexture("_BiomeMap", biomeMap);
+			buildBiomeLUT();
+			mat.SetTexture("_BiomeLUT", biomeLUT);
+			int bw = biomeMap != null ? biomeMap.width : 1, bh = biomeMap != null ? biomeMap.height : 1;
+			mat.SetVector("_BiomeMapSize", new Vector4(bw, bh, biomeMap != null ? biomeLUTCount : 1, biomeMap != null ? 1f : 0f));
+
+			// Per-source toggles: the owning window's own settings block (see SCANmapProfile.BiomeToggles).
+			profile.BiomeToggles(out bool border, out float biomeTransparency);
+			mat.SetFloat("_BiomeTransparency", biomeTransparency);
+			mat.SetFloat("_BiomeBorder", border ? 1f : 0f);
+		}
+
 		// Per-mode data textures + uniforms for composite. Visual's ScaledSpace textures are set by
 		// the caller; here we upload the CPU-cache data for Altimetry/Slope/Biome + the resource overlay.
 		private void setModeUniforms()
@@ -1859,17 +1872,8 @@ namespace SCANsat.SCAN_Map
 			}
 			else if (mType == mapType.Biome)
 			{
-				compositeMaterial.SetTexture("_BiomeIndexTex", biomeIndexTex);   // uploaded incrementally per row in getPartialMap
-				compositeMaterial.SetColor("_LowBiomeColor", SCANcontroller.controller.lowBiomeColor32);
-				compositeMaterial.SetColor("_HighBiomeColor", SCANcontroller.controller.highBiomeColor32);
-				// Per-source toggles: the owning window's own settings block (see SCANmapProfile.BiomeToggles).
-				profile.BiomeToggles(colorMap, out bool border, out bool stock, out float biomeTransparency);
-				compositeMaterial.SetFloat("_BiomeTransparency", biomeTransparency);
-				compositeMaterial.SetFloat("_BiomeBorder", border ? 1f : 0f);
-				buildBiomeLUT();
-				compositeMaterial.SetTexture("_BiomeLUT", biomeLUT);
-				compositeMaterial.SetFloat("_BiomeCount", biomeLUTCount);
-				compositeMaterial.SetFloat("_StockBiomes", stock ? 1f : 0f);
+				applyBiomeToMaterial(compositeMaterial);
+
 				// Elevation underlay: biome blends its colour with grey elevation by BiomeTransparency.
 				// _HasElevation 0 (no PQS, or a source that samples no elevation at all) leaves the underlay
 				// grey in the shader, which is what the CPU renderer did; the shader greys pixels with no
@@ -2725,7 +2729,7 @@ namespace SCANsat.SCAN_Map
 		{
 			if (mType == mapType.Biome)
 			{
-				return !biomeMap;
+				return biomeMap == null;
 			}
 			return (mType == mapType.Altimetry || mType == mapType.Slope) && !pqs;
 		}
@@ -2770,7 +2774,7 @@ namespace SCANsat.SCAN_Map
 
 			// Biome rows are cached in biome_indexmap (per body and size, and per window for a pixel-space
 			// map, like the height cache): a row already sampled skips the per-pixel biome lookups entirely.
-			bool wantBiome = mType == mapType.Biome && biomeMap && biomeRowCached != null && row < biomeRowCached.Length && !biomeRowCached[row];
+			bool wantBiome = mType == mapType.Biome && biomeMap != null && biomeRowCached != null && row < biomeRowCached.Length && !biomeRowCached[row];
 			// The planet overlay's elevation comes only from the body's prebuilt height grid (the terrain
 			// overlay never samples PQS on its own account).
 			bool wantElev = mType != mapType.Visual && (mType != mapType.Biome || profile.BiomeUnderlay)
@@ -2859,8 +2863,8 @@ namespace SCANsat.SCAN_Map
 		private bool wantsGpuHeights()
 		{
 			bool wantElev = mType == mapType.Altimetry || mType == mapType.Slope || (mType == mapType.Biome && profile.BiomeUnderlay);
-			if (!GpuHeightsAllowed || !wantElev || !pqs || big_heightmap == null || heightGridPass || profile.PlanetUV
-				|| !SCANmirage.IsMirageBody(body) || !SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBFloat))
+			if (!GpuHeightsAllowed || (!wantElev && biomeMap == null) || !pqs || big_heightmap == null || heightGridPass || profile.PlanetUV
+				|| !SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBFloat))
 			{
 				return false;
 			}
@@ -2894,13 +2898,8 @@ namespace SCANsat.SCAN_Map
 		{
 			loading = false;
 
-			if (!GpuHeightsAllowed || !SCANmirage.IsMirageBody(body) || profile.GeographicCache
+			if (!GpuHeightsAllowed || profile.GeographicCache
 				|| (mType != mapType.Slope && mType != mapType.Biome))
-			{
-				return false;
-			}
-
-			if (mType == mapType.Biome && !gpuBiomes)
 			{
 				return false;
 			}
@@ -2939,6 +2938,11 @@ namespace SCANsat.SCAN_Map
 					wrapMode = TextureWrapMode.Clamp,
 				};
 				heightTex.Create();
+			}
+
+			if (mType == mapType.Biome)
+			{
+				applyBiomeToMaterial(heightMaterial);
 			}
 
 			updateCoverageFlags();
@@ -2986,6 +2990,11 @@ namespace SCANsat.SCAN_Map
 						wrapMode = TextureWrapMode.Clamp,
 					};
 					heightTex.Create();
+				}
+
+				if (mType == mapType.Biome)
+				{
+					applyBiomeToMaterial(heightMaterial);
 				}
 
 				updateCoverageFlags();
@@ -3051,33 +3060,22 @@ namespace SCANsat.SCAN_Map
 		// and north there, which turn its plane points into directions with no trig at all.
 		private void setHeightCoordinates()
 		{
-			// Biomes: Kopernicus's map as a texture, and the biome map texel each column and row falls on
-			Texture2D biomes = gpuBiomes ? biomeTexture(body) : null;
-			int bw = biomes != null ? biomes.width : 1, bh = biomes != null ? biomes.height : 1;
-			heightMaterial.SetTexture("_BiomeMap", biomes);
-			heightMaterial.SetVector("_BiomeMapSize", new Vector4(bw, bh, biomes != null ? body.BiomeMap.Attributes.Length : 1, biomes != null ? 1f : 0f));
-
 			// A table's first row the coordinate itself, its second the biome map's
-			Color[] columns = new Color[2 * mapwidth];
+			Color[] columns = new Color[mapwidth];
 			for (int i = 0; i < mapwidth; i++)
 			{
 				double raw = (i * 1.0f / mapscale) - 180f + lon_offset;
 				double r = Mathf.Deg2Rad * raw;
 				double c = Math.Cos(r), s = Math.Sin(r);
 				columns[i] = new Color((float)c, (float)s, (float)raw, Math.Abs(c) >= Math.Abs(s) ? 1f : 0f);
-				columns[mapwidth + i] = new Color((float)biomeColumn(raw, bw), 0f, 0f, 0f);
 			}
 
-			Color[] rows = new Color[2 * mapheight];
+			Color[] rows = new Color[mapheight];
 			for (int j = 0; j < mapheight; j++)
 			{
 				double raw = (j * 1.0f / mapscale) - 90f + lat_offset;
 				double r = Mathf.Deg2Rad * raw;
 				rows[j] = new Color((float)Math.Cos(r), (float)Math.Sin(r), (float)raw, 0f);
-				// Past a pole the CPU's unprojection turns the latitude back and the longitude half round
-				bool flipped = !profile.GeographicCache && (raw > 90 || raw < -90);
-				double lat = raw > 90 ? 180 - raw : raw < -90 ? -180 - raw : raw;
-				rows[mapheight + j] = new Color((float)biomeRow(profile.GeographicCache ? raw : lat, bh), flipped ? 1f : 0f, 0f, 0f);
 			}
 
 			heightMaterial.SetTexture("_HeightColumns", coordinateTable(ref heightColumns, columns));
@@ -3090,31 +3088,6 @@ namespace SCANsat.SCAN_Map
 			heightMaterial.SetVector("_OrthoMeridian", new Vector4((float)Math.Cos(lon0), 0f, (float)Math.Sin(lon0), 0f));
 		}
 
-		// Kopernicus's GetAtt and GetBilinearCoordinates, for a longitude or a latitude in degrees: where it falls
-		// on a biome map that many texels wide or high, as KopernicusCBAttributeMapSO.GetPixelBiome reads it
-		private static double biomeColumn(double lonDeg, int width)
-		{
-			double lon = Mathf.Deg2Rad * lonDeg - Math.PI / 2.0;
-			if (lon < 0.0)
-			{
-				lon += Math.PI * 2.0;
-			}
-
-			lon %= Math.PI * 2.0;
-			double x = 1.0 - lon * (1.0 / (2.0 * Math.PI));
-			return Math.Abs(x - Math.Floor(x)) * width;
-		}
-
-		private static double biomeRow(double latDeg, int height)
-		{
-			double y = Mathf.Deg2Rad * latDeg * (1.0 / Math.PI) + 0.5;
-			y = y >= 1.0 ? 1.0 - 1.1102230246251565E-16 : Math.Max(y, 0.0);
-			return y * height;
-		}
-
-		// Kopernicus keeps a body's biome map as one biome index per texel (KopernicusCBAttributeMapSO), which the
-		// height pass looks biomes up in as its GetAtt does: that, as an R8 texture, once per body and scene.
-		// Null for any other kind of map, and the CPU looks them up.
 		private static readonly Dictionary<CelestialBody, Texture2D> biomeTextures = new Dictionary<CelestialBody, Texture2D>();
 		private static readonly System.Reflection.FieldInfo mapData = typeof(MapSO).GetField("_data", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
 		private static readonly System.Reflection.FieldInfo mapWidth = typeof(MapSO).GetField("_width", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
@@ -3244,11 +3217,6 @@ namespace SCANsat.SCAN_Map
 				{
 					int k = 4 * (row * mapwidth + i);
 					float h = texels[k], scanned = texels[k + 1];
-					if (gpuBiomes)
-					{
-						biome_indexmap[i, row] = texels[k + 2];
-						passBiomeSamples++;
-					}
 
 					bool rangeCell = heightFillRange && scanned > -0.5f && (row & 3) == 0 && (i & 3) == 0;
 					if (scanned > 0.5f || rangeCell)
@@ -3264,11 +3232,6 @@ namespace SCANsat.SCAN_Map
 						if (v > rangeMax) { rangeMax = v; }
 						rangeSamples++;
 					}
-				}
-
-				if (gpuBiomes)
-				{
-					biomeRowCached[row] = true;
 				}
 			}
 

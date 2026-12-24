@@ -1603,7 +1603,7 @@ namespace SCANsat.SCAN_Unity
 
 							biomes = inView;
 
-							return spotmap.MapLegend.getLegend(data, SCANcontroller.controller.zoomMapColor, SCAN_Settings_Config.Instance.BigMapStockBiomes, biomes.ToArray(), true);
+							return spotmap.MapLegend.getLegend(data, SCANcontroller.controller.zoomMapColor, biomes.ToArray(), true);
 						}
 						else
 						{

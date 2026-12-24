@@ -27,7 +27,6 @@ namespace SCANsat.SCAN_Map
 		private float legendMin, legendMax;
 		private SCANPalette dataPalette;
 		private bool legendScheme;
-		private bool stockScheme;
 		private CelestialBody body;
 		private string[] legendBiomes;   // the biomes the biome legend was drawn for, in its order
 
@@ -98,7 +97,7 @@ namespace SCANsat.SCAN_Map
 			return legend;
 		}
 
-		public Texture2D getLegend(SCANdata data, bool color, bool stock, CBAttributeMapSO.MapAttribute[] biomes, bool reset = false)
+		public Texture2D getLegend(SCANdata data, bool color, CBAttributeMapSO.MapAttribute[] biomes, bool reset = false)
 		{
 			// The list is part of the key: the maps list only the biomes they show, which grows with coverage
 			bool sameBiomes = legendBiomes != null && legendBiomes.Length == biomes.Length;
@@ -107,18 +106,17 @@ namespace SCANsat.SCAN_Map
 				sameBiomes = legendBiomes[k] == biomes[k].name;
 			}
 
-			if (legend != null && legendScheme == color && stockScheme == stock && body == data.Body && sameBiomes && !reset)
+			if (legend != null && legendScheme == color && body == data.Body && sameBiomes && !reset)
 			{
 				return legend;
 			}
 
 			dataPalette = new SCANPalette();
 
-			if (legend != null) UnityEngine.Object.Destroy(legend);
+			if (legend != null) { UnityEngine.Object.Destroy(legend); }
 			legend = newLegendTexture(256, FilterMode.Point);
 			body = data.Body;
 			legendScheme = color;
-			stockScheme = stock;
 			legendBiomes = new string[biomes.Length];
 			for (int k = 0; k < biomes.Length; k++)
 			{
@@ -143,13 +141,9 @@ namespace SCANsat.SCAN_Map
 
 				for (int i = start; i < end; i++)
 				{
-					if (stock && color)
+					if (color)
 					{
 						pix[i] = biomes[biome_idx].mapColor;
-					}
-					else if (color)
-					{
-						pix[i] = palette.lerp(SCANcontroller.controller.lowBiomeColor32, SCANcontroller.controller.highBiomeColor32, t);
 					}
 					else
 					{

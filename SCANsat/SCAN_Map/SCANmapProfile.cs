@@ -187,7 +187,7 @@ namespace SCANsat.SCAN_Map
 		/// the owning window's own settings block, and the blend toward the elevation underlay is the
 		/// BiomeTransparency setting where a source draws an underlay at all.
 		/// </summary>
-		internal void BiomeToggles(bool colorMap, out bool border, out bool stock, out float transparency)
+		internal void BiomeToggles(out bool border, out float transparency)
 		{
 			SCAN_Settings_Config s = SCAN_Settings_Config.Instance;
 			transparency = s.BiomeTransparency;
@@ -196,21 +196,17 @@ namespace SCANsat.SCAN_Map
 			{
 				case BiomeStyle.BigMap:
 					border = s.BigMapBiomeBorder;
-					stock = s.BigMapStockBiomes && colorMap;
 					break;
 				case BiomeStyle.SmallMap:
 					border = s.SmallMapBiomeBorder;
-					stock = s.SmallMapStockBiomes;
 					transparency = 0f;
 					break;
 				case BiomeStyle.Flat:
 					border = false;
-					stock = true;
 					transparency = 0f;
 					break;
 				default:
 					border = s.ZoomMapBiomeBorder;
-					stock = s.BigMapStockBiomes && colorMap;
 					break;
 			}
 		}

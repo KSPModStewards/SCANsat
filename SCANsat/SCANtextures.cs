@@ -23,6 +23,16 @@ using Log = KSPCommunityLib.Logging.Log;
 
 namespace SCANsat
 {
+	// Texture type defines the index order for bundled textures stored in a list / array.
+	enum TextureType
+	{
+		Color = 0,
+		Height = 1,
+		Normal = 2,
+		Emissive = 3,
+		Total = 4
+	}
+
 	/// <summary>
 	/// Per-body Visual-map texture sources. Reads the body's SCANSAT_BODY_TEXTURES node (if any) into
 	/// resolved absolute paths and loads the colour/normal maps to the GPU one mip level at a time -
@@ -33,10 +43,14 @@ namespace SCANsat
 	{
 		public CelestialBody body;
 
-		/* Resolved absolute paths from a SCANSAT_BODY_TEXTURES node; null when not declared */
+		/*
+		 * Resolved absolute paths from a SCANSAT_BODY_TEXTURES node; null when not declared.
+		 * Biome data sourced from the body.BiomeMap - a Kopernicus object generated in-game.
+		 */
+		public string colorMapPath = null;
 		public string heightMapPath = null;
 		public string normalMapPath = null;
-		public string colorMapPath = null;
+		public string emissiveMapPath = null;
 
 		/* GPU textures loaded from the cfg, one mip each */
 		private SCANddsHeader colorHeader;
@@ -47,6 +61,8 @@ namespace SCANsat
 		private int normalMip = -1;
 		private bool colorFailed;    // header or loader rejected the file: logged once, not retried
 		private bool normalFailed;
+		private CPUTexture2D[] memoryMappedTextures = new CPUTexture2D[(int)TextureType.Total];
+		private Texture[] scaledTextures = new Texture[(int)TextureType.Total];    // the loader's Texture2D, or a RenderTexture holding a downscale of a mip-less file
 
 		private static HashSet<string> configuredBodies;
 		private static readonly HashSet<string> failedColorBodies = new HashSet<string>();
@@ -61,12 +77,12 @@ namespace SCANsat
 
 		public Texture ColorTexture
 		{
-			get { return colorTex; }
+			get { return scaledTextures[(int)TextureType.Color]; }
 		}
 
 		public Texture NormalTexture
 		{
-			get { return normalTex; }
+			get { return scaledTextures[(int)TextureType.Normal]; }
 		}
 
 		/// <summary>The declared colorMap will not load: the cfg cannot serve this body's Visual map.</summary>
@@ -164,32 +180,34 @@ namespace SCANsat
 		/// <summary>Resolve the node's declared map paths against GameData; missing files warn once a session.</summary>
 		private void GetTexturePathsFromConfig(ConfigNode node, string gameData)
 		{
-			heightMapPath = resolve(gameData, node.GetValue("heightMap"));
-			normalMapPath = resolve(gameData, node.GetValue("normalMap"));
-			colorMapPath = resolve(gameData, node.GetValue("colorMap"));
+			colorMapPath = resolve(node.GetValue("colorMap"));
+			heightMapPath = resolve(node.GetValue("heightMap"));
+			normalMapPath = resolve(node.GetValue("normalMap"));
+			emissiveMapPath = resolve(node.GetValue("emissiveMap"));
 		}
 
-		/* The folder every SCANSAT_BODY_TEXTURES path is relative to; resolved once per session */
+		/* SCANSAT_BODY_TEXTURES is set relative to GameData. Resolved once per session. */
 		private static string gameDataFolder;
 
 		internal static string GameDataFolder()
 		{
 			if (gameDataFolder == null)
 			{
-				gameDataFolder = Directory.GetParent(KSPUtil.ApplicationRootPath).FullName + "/GameData/";
+				gameDataFolder = Directory.GetParent(KSPUtil.ApplicationRootPath).FullName.Replace("\\", "/") + "/GameData/";
 			}
 
 			return gameDataFolder;
 		}
 
-		private static string resolve(string baseFolder, string cfgPath)
+		private static string resolve(string cfgPath)
 		{
 			if (string.IsNullOrEmpty(cfgPath))
 			{
 				return null;
 			}
 
-			string path = (baseFolder + cfgPath).Replace("\\", "/");
+			cfgPath = cfgPath.Replace("\\", "/");
+			string path = GameDataFolder() + cfgPath;
 			if (File.Exists(path))
 			{
 				return path;

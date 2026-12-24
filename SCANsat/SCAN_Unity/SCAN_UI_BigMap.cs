@@ -1822,7 +1822,7 @@ namespace SCANsat.SCAN_Unity
 							// may be another mode's); the pass's end draws it again.
 							biomes = bigmap.BiomesInView() ?? new List<CBAttributeMapSO.MapAttribute>();
 
-							return bigmap.MapLegend.getLegend(data, SCANcontroller.controller.bigMapColor, SCAN_Settings_Config.Instance.BigMapStockBiomes, biomes.ToArray());
+							return bigmap.MapLegend.getLegend(data, SCANcontroller.controller.bigMapColor, biomes.ToArray());
 						}
 						else
 						{

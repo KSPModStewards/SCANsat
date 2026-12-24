@@ -145,10 +145,7 @@ Shader "Hidden/SCANsat/VisualComposite"
 			// for a row past a pole (g = 1) the longitude half the map round.
 			sampler2D _HeightColumns;
 			sampler2D _HeightRows;
-			// Kopernicus's biome map, a biome index per texel (R8); x = width, y = height, z = biomes, w = 1 to
-			// look them up
-			sampler2D _BiomeMap;
-			float4 _BiomeMapSize;
+
 			float4 _OrthoCentre;
 			float4 _OrthoEast;
 			float4 _OrthoNorth;
@@ -164,12 +161,10 @@ Shader "Hidden/SCANsat/VisualComposite"
 			float4 _SlopeHiColorTwo;
 
 			// Biome
-			float4 _LowBiomeColor;
-			float4 _HighBiomeColor;
+			sampler2D _BiomeMap;  // Kopernicus's biome map, a biome index per texel (R8)
+			float4 _BiomeMapSize;  // Biome Map Dimensions: x = width, y = height, z = number of biomes, w = 1 if biomes are present else 0
 			float _BiomeTransparency;
 			float _BiomeBorder;     // 1 draw white biome borders
-			float _StockBiomes;     // 1 use stock biome mapColors (_BiomeLUT), 0 low/high gradient
-			float _BiomeCount;      // number of biomes (for the _BiomeLUT index)
 			float _HasElevation;    // 1 when the body has terrain to sample for the underlay (the map's pqs flag); 0 keeps it grey
 
 			// Resource overlay
@@ -783,7 +778,7 @@ Shader "Hidden/SCANsat/VisualComposite"
 						else
 						{
 							// stock mapColor (LUT by biome fraction) or low/high gradient, + grey elevation underlay
-							float4 g = _StockBiomes > 0.5 ? tex2D(_BiomeLUT, float2(bIdx + 0.5 / max(_BiomeCount, 1.0), 0.5)) : lerp(_LowBiomeColor, _HighBiomeColor, bIdx);
+							float4 g = tex2D(_BiomeLUT, float2(bIdx + 0.5 / max(_BiomeMapSize.z, 1.0), 0.5));
 							// The underlay is palette.Grey (0.5) unless the body has terrain and this pixel's
 							// altimetry is scanned - what the CPU renderer did. An unsampled cell is 0 in the
 							// cache, so shading it anyway drags the biome colour toward black. Coverage test as
