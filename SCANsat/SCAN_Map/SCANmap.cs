@@ -1465,18 +1465,15 @@ namespace SCANsat.SCAN_Map
 			compositeMaterial.SetFloat("_MapMode", (float)(int)mType);
 			setModeUniforms();
 
-			// Slope and Biome on a Mirage body read their data from pass 1's per-pixel output rendered for this
+			// Slope on a Mirage body read their data from pass 1's per-pixel output rendered for this
 			// frame instead of the window's CPU caches, so a gesture re-colours at once (renderLiveHeights). The
-			// binding replaces _ElevationTex after setModeUniforms has set it: Slope's five taps and Biome's
-			// underlay read .r from it unchanged, and _LiveBiome points the index reads at its .b channel.
+			// binding replaces _ElevationTex after setModeUniforms has set it.
 			bool liveData = renderLiveHeights(out bool liveLoading);
 			lastCompositeMirageLoading |= liveLoading;   // tiles still landing: re-composite as they do for Altimetry
 			if (liveData)
 			{
 				compositeMaterial.SetTexture("_ElevationTex", heightTex);
 			}
-
-			compositeMaterial.SetFloat("_LiveBiome", liveData && mType == mapType.Biome ? 1f : 0f);
 
 			// Re-compositing each frame with a new reveal fraction animates the RawImage - already pointed
 			// at visualRenderTex - in place. A source without a sweep (the planet overlay) composites once,

@@ -30,7 +30,6 @@ Shader "Hidden/SCANsat/VisualComposite"
 		_GasGiant ("Scaled Color Is A Cloud Pattern", Float) = 0
 		_CoverageFlags ("Coverage Flags", 2D) = "black" {}
 		_ElevationTex ("Elevation", 2D) = "black" {}
-		_BiomeIndexTex ("Biome Index", 2D) = "black" {}
 		_ResourceTex ("Resource Abundance", 2D) = "black" {}
 		_PaletteLUT ("Palette LUT", 2D) = "white" {}
 		// Cosmetic sweep reveal. Defaults render the whole map (SweepY >= 1) so a fresh
@@ -45,7 +44,6 @@ Shader "Hidden/SCANsat/VisualComposite"
 		_HasSource ("Has Visual Source", Float) = 1
 		_MirageColor ("Visual From Mirage Tiles", Float) = 0
 		_HeightMirage ("Live Height From Mirage Tiles (Altimetry)", Float) = 0
-		_LiveBiome ("Live Biome Index From The Height Pass", Float) = 0
 		_MirageTiles ("Mirage Colour Tiles", 2D) = "gray" {}
 		_MirageNormals ("Mirage Normal Tiles", 2D) = "gray" {}
 		_MirageIndirection ("Mirage Tile Slots", 2D) = "black" {}
@@ -75,7 +73,6 @@ Shader "Hidden/SCANsat/VisualComposite"
 			sampler2D _GasRamp;         // 1-D (2xN) colour gradient a gas giant's cloud pattern is looked up in
 			sampler2D _CoverageFlags;   // 360x180, point-sampled. R=low byte, G=high byte of SCANdata.coverage Int16
 			sampler2D _ElevationTex;    // mapW x mapH, R = raw elevation (metres); from big_heightmap. Addressed per _PixelSpace
-			sampler2D _BiomeIndexTex;   // mapW x mapH, R = biome index fraction [0,1]; from biome_indexmap. Addressed per _PixelSpace
 			sampler2D _ResourceTex;     // resW x resH, R = abundance fraction [0,1]; from resourceCache. Addressed per _PixelSpace
 			sampler2D _PaletteLUT;      // 1-D (Nx1) elevation colour ramp baked from heightToColor (colour)
 			sampler2D _PaletteGreyLUT;  // 1-D grey ramp for LoRes-only altimetry (nowColor=false)
@@ -106,11 +103,6 @@ Shader "Hidden/SCANsat/VisualComposite"
 			// the same samplers as Visual's colour (SCANmap.composite binds them per mode). No new sampler:
 			// the map pass already references these for its Visual branch.
 			float _HeightMirage;
-			// 1: Biome reads its index from pass 1's per-pixel output, which SCANmap.composite renders for this
-			// frame and binds as _ElevationTex (the index fraction rides its .b channel), so a gesture re-colours
-			// at once. Slope needs no flag - it already reads _ElevationTex.r, live the same way. No new sampler:
-			// both ride textures pass 0 already references.
-			float _LiveBiome;
 			sampler2D _MirageTiles;       // colour, bilinear: a slot's border keeps the filter seamless across tiles
 			sampler2D _MirageNormals;     // normals in the same slots, BC5: r = 0.5 - 0.5 east, g = 0.5 - 0.5 north. Bound when _HasNormal
 			sampler2D _MirageIndirection; // per tile of the level, point-sampled at (tx, face * n + ty): rg = slot column and row / 255, a = 1 once landed
@@ -539,16 +531,13 @@ Shader "Hidden/SCANsat/VisualComposite"
 				return float2(saturate((lon + 180.0) / 360.0), saturate((lat + 90.0) / 180.0));
 			}
 
-			// The one addressing rule for the data textures: where screen pixel p reads them. Pixel space
-			// reads at p itself; geographic reads at the equirect uv of p's unprojected lon/lat. A
+			// Biome data needs geographic data to determine where pixels should be drawn.
+			// This produces the equirect uv of p's unprojected lon/lat. A
 			// neighbour is always the neighbouring SCREEN pixel put through this same rule, so a biome
 			// border stays one screen pixel wide under every projection. Returns 0.0 when p is off the map
 			// (outside the projection's disc), 1.0 otherwise - a float flag, as unproject's.
 			float dataUVAt(float2 p, out float2 uv)
 			{
-				uv = p;
-				if (_PixelSpace > 0.5)
-					return 1.0;
 				float lon, lat;
 				float onMap = unproject(rawLonAt(p.x), rawLatAt(p.y), lon, lat);
 				uv = geoUVOf(lon, lat);
@@ -580,8 +569,7 @@ Shader "Hidden/SCANsat/VisualComposite"
 						return _RedlineColor;
 				}
 
-				float vy = i.uv.y;
-				float2 pixUV = float2(i.uv.x, vy);
+				float2 pixUV = float2(i.uv.x, i.uv.y);
 				float2 pix = floor(pixUV * float2(_MapWidth, _MapHeight));
 
 				// Row window (RPM reserved rows) = the CPU path's mapHidden -> palette.Clear.
@@ -590,7 +578,7 @@ Shader "Hidden/SCANsat/VisualComposite"
 
 				// Pixel -> raw coord, then unproject (rawLonAt: a planet overlay's columns run the planet's way).
 				float lon, lat;
-				if (unproject(rawLonAt(i.uv.x), rawLatAt(vy), lon, lat) < 0.5)
+				if (unproject(rawLonAt(i.uv.x), rawLatAt(i.uv.y), lon, lat) < 0.5)
 					return _ClearColor;
 
 				// Coverage stencil lookup (SCANUtil.icLON/icLAT -> Coverage[ilon,ilat]).
@@ -731,65 +719,51 @@ Shader "Hidden/SCANsat/VisualComposite"
 				{
 					if (covHas(cov, 3.0))
 					{
-						// _LiveBiome: SCANmap.composite rendered pass 1's per-pixel output for this frame and bound it
-						// as _ElevationTex - the biome index fraction rides its .b channel, looked up from the body's
-						// biome map at each pixel's own lon/lat - so a gesture re-colours with no CPU cache and no
-						// settle. Otherwise the window's biome index texture as before. The underlay below reads
-						// _ElevationTex.r either way, which is live too once bound to that output.
-						float bIdx;
-						if (_LiveBiome > 0.5)
-							bIdx = tex2D(_ElevationTex, dUV).b;
-						else
-							bIdx = tex2D(_BiomeIndexTex, dUV).r;
-						float2 tx = float2(1.0 / _MapWidth, 1.0 / _MapHeight);
+						// _BiomeMap sourced from Kopernicus, and is inverted and shifted relative to other maps
+						float2 flippedBiomeUV = geoUVOf(lon, lat);
+						float2 biomeUV = float2(fmod(1.75 - flippedBiomeUV.x, 1.0), flippedBiomeUV.y);
+						float bIdx = tex2D(_BiomeMap, biomeUV).r;
+						// float2 tx = float2(1.0 / _BiomeMapSize.x, 1.0 / _BiomeMapSize.y);  // ↑ Biome ID between [0, 1]
 						// Border: differs from the SCREEN pixel to the left or the row below (the CPU's mapline
 						// compare), each read through the same addressing rule as this pixel, so the border is one
 						// screen pixel wide under every projection. A neighbour off the map (outside a projection's
 						// disc) is no border.
-						float2 uvL, uvD;
-						float onL = dataUVAt(pixUV - float2(tx.x, 0), uvL);
-						float onD = dataUVAt(pixUV - float2(0, tx.y), uvD);
-						float bL, bD;
-						if (_LiveBiome > 0.5)
-						{
-							bL = onL > 0.5 ? tex2D(_ElevationTex, uvL).b : bIdx;
-							bD = onD > 0.5 ? tex2D(_ElevationTex, uvD).b : bIdx;
-						}
-						else
-						{
-							bL = onL > 0.5 ? tex2D(_BiomeIndexTex, uvL).r : bIdx;
-							bD = onD > 0.5 ? tex2D(_BiomeIndexTex, uvD).r : bIdx;
-						}
+						// float2 uvL, uvD;
+						// float onL = dataUVAt(biomeUV - float2(tx.x, 0), uvL);
+						// float onD = dataUVAt(biomeUV - float2(0, tx.y), uvD);
+						// float bL = onL > 0.5 ? tex2D(_BiomeMap, uvL).r : bIdx;
+						// float bD = onD > 0.5 ? tex2D(_BiomeMap, uvD).r : bIdx;
 						// A float flag, not a bool: keep boolean results out of anything FXC can fold into a
 						// movc (see unproject).
-						float edge = (abs(bIdx - bL) > 0.0001 || abs(bIdx - bD) > 0.0001) ? 1.0 : 0.0;
+						float edge = 0.0;  //(abs(bIdx - bL) > 0.0001 || abs(bIdx - bD) > 0.0001) ? 1.0 : 0.0;
 						if (_ColorMode <= 0.5)
 						{
 							// Greyscale (SCANmap.getPartialMap: palette.lerp(Black, White, biome index)),
-							// with no elevation underlay. The CPU renderer drew the white edge in greyscale
-							// whatever the border toggle said; here the toggle is honoured.
-							float g = (edge > 0.5 && _BiomeBorder > 0.5) ? 1.0 : bIdx;
-							col = float4(g, g, g, 1.0);
+							// with no elevation underlay. Scale biome index to sit between 0 and 1
+							// float g = (edge > 0.5 && _BiomeBorder > 0.5) ? 1.0 : bIdx;
+							col = float4(bIdx, bIdx, bIdx, 1.0);
+							// col = float4(g, g, g, 1.0);
 						}
-						else if (_BiomeBorder > 0.5 && edge > 0.5)
-						{
-							col = float4(1.0, 1.0, 1.0, 1.0);   // palette.White border
-						}
+						// else if (_BiomeBorder > 0.5 && edge > 0.5)
+						// {
+						// 	col = float4(1.0, 1.0, 1.0, 1.0);   // palette.White border
+						// }
 						else
 						{
 							// stock mapColor (LUT by biome fraction) or low/high gradient, + grey elevation underlay
-							float4 g = tex2D(_BiomeLUT, float2(bIdx + 0.5 / max(_BiomeMapSize.z, 1.0), 0.5));
+							float4 g = tex2D(_BiomeLUT, float2(bIdx * 2.0 * (_BiomeMapSize.z - 1.0), 0.5));
 							// The underlay is palette.Grey (0.5) unless the body has terrain and this pixel's
 							// altimetry is scanned - what the CPU renderer did. An unsampled cell is 0 in the
 							// cache, so shading it anyway drags the biome colour toward black. Coverage test as
 							// in the Altimetry branch (SCANtype.Altimetry = LoRes | HiRes, "either").
-							float eg = 0.5;
-							if (_HasElevation > 0.5 && (covHas(cov, 0.0) || covHas(cov, 1.0)))
-							{
-								float belev = tex2D(_ElevationTex, dUV).r;
-								eg = _TerrainRange > 0.0 ? saturate((belev - _TerrainMin) / _TerrainRange) : 0.5;
-							}
-							col = lerp(g, float4(eg, eg, eg, 1.0), _BiomeTransparency);
+							// float eg = 0.5;
+							// if (_HasElevation > 0.5 && (covHas(cov, 0.0) || covHas(cov, 1.0)))
+							// {
+							// 	float belev = tex2D(_ElevationTex, dUV).r;
+							// 	eg = _TerrainRange > 0.0 ? saturate((belev - _TerrainMin) / _TerrainRange) : 0.5;
+							// }
+							// col = lerp(g, float4(eg, eg, eg, 1.0), _BiomeTransparency);
+							col = g;
 							col.a = 1.0;
 						}
 					}
