@@ -17,8 +17,9 @@
 // after any change here; the C# side sets every uniform below each frame, and a uniform the loaded
 // bundle does not know is silently ignored, so DLL and bundle can be updated independently.
 // Data-texture ORIENTATION (the geo UV mappings below) is the main thing to verify in-game - if a
-// mode is mirrored/flipped, adjust geoUVOf / dataUVAt (same class of fix as Visual's
-// `fLon = 1 - fLon`).
+// mode is mirrored/flipped, adjust geoUVOf / biomeTexUV (same class of fix as Visual's
+// `fLon = 1 - fLon`). _BiomeMap does not read geoUVOf at all: it is Kopernicus/stock
+// CBAttributeMapSO data whose layout GetAtt defines, so it reads biomeTexUV instead.
 Shader "Hidden/SCANsat/VisualComposite"
 {
 	Properties
@@ -153,7 +154,11 @@ Shader "Hidden/SCANsat/VisualComposite"
 			float4 _SlopeHiColorTwo;
 
 			// Biome
-			sampler2D _BiomeMap;  // Kopernicus's biome map, a biome index per texel (R8)
+			// Kopernicus's biome map, its byte data copied verbatim into an R8 texture: each texel holds that
+			// cell's raw biome index, so .r = index/255 - NOT a fraction of the count. The layout is what
+			// CBAttributeMapSO.GetAtt reads (column 0 at 90 E, longitude decreasing westward; row 0 south pole):
+			// see biomeTexUV for the addressing and SCANmap.biomeTexture for the copy.
+			sampler2D _BiomeMap;
 			float4 _BiomeMapSize;  // Biome Map Dimensions: x = width, y = height, z = number of biomes, w = 1 if biomes are present else 0
 			float _BiomeTransparency;
 			float _BiomeBorder;     // 1 draw white biome borders
@@ -182,12 +187,13 @@ Shader "Hidden/SCANsat/VisualComposite"
 			float _SweepBand;              // redline thickness in rows
 			float4 _RedlineColor;          // the advancing scanline colour
 
-			// Data-texture addressing, one rule for the three data textures (elevation, biome index,
-			// resource): 0 = geographic, the texture is an equirect grid of the whole globe, read at the
-			// pixel's unprojected lon/lat (the big map, the planet overlay - their caches survive a
-			// projection change or a re-centring); 1 = pixel space, the texture is the map's own window,
-			// filled per rendered pixel and read at the pixel uv (the zoom map, RPM, the small map). See
-			// dataUVAt.
+			// Data-texture addressing, one rule for the two cached data textures (elevation, resource):
+			// 0 = geographic, the texture is an equirect grid of the whole globe, read at the pixel's
+			// unprojected lon/lat (the big map, the planet overlay - their caches survive a projection
+			// change or a re-centring); 1 = pixel space, the texture is the map's own window, filled per
+			// rendered pixel and read at the pixel uv (the zoom map, RPM, the small map). Biome reads no
+			// cached texture: _BiomeMap is the body's Kopernicus map whatever the source, so it always
+			// goes through biomeTexUV / biomeUVAt - geographic in both spaces.
 			float _PixelSpace;
 
 			// Rows outside [_RowMin, _RowMax] (map rows, inclusive) draw _ClearColor: RPM props reserve
@@ -531,16 +537,38 @@ Shader "Hidden/SCANsat/VisualComposite"
 				return float2(saturate((lon + 180.0) / 360.0), saturate((lat + 90.0) / 180.0));
 			}
 
-			// Biome data needs geographic data to determine where pixels should be drawn.
-			// This produces the equirect uv of p's unprojected lon/lat. A
-			// neighbour is always the neighbouring SCREEN pixel put through this same rule, so a biome
-			// border stays one screen pixel wide under every projection. Returns 0.0 when p is off the map
-			// (outside the projection's disc), 1.0 otherwise - a float flag, as unproject's.
-			float dataUVAt(float2 p, out float2 uv)
+			// Where a lon/lat reads _BiomeMap: the texel CBAttributeMapSO.GetAtt picks (stock and
+			// KopernicusCBAttributeMapSO alike - GetPixelBiome / GetBilinearCoordinates), the same rule the
+			// height pass's biomeCoords applies and that the old CPU path got its indices from
+			// (SCANUtil.getBiomeIndexFraction -> body.BiomeMap.GetAtt). GetAtt turns longitude so it starts
+			// at 90 E, wraps it into [0,360), then reads x = 1 - lon'/360 and y = lat/180 + 0.5: column 0 of
+			// the map sits at 90 degrees east with columns increasing westward (KSP's planet-texture layout)
+			// and row 0 is the south pole - mirrored in x and shifted against an equirect (lon+180)/360 grid,
+			// which is why _BiomeMap reads this turn where every other geographic texture reads geoUVOf.
+			// Returned as a uv, not texels: point filtering then lands on exactly the texel GetBilinear-
+			// Coordinates' floor() would index, wraps at the dateline like its maxX = 0 does, and clamps at
+			// the poles as its y clamp does.
+			float2 biomeTexUV(float lon, float lat)
+			{
+				float turn = (lon - 90.0) / 360.0;
+				turn -= floor(turn);
+				float u = 1.0 - turn;
+				u -= floor(u);
+				return float2(u, saturate(lat / 180.0 + 0.5));
+			}
+
+			// The biome map's uv for a SCREEN pixel p, through the same rule as this pixel's own read:
+			// unproject to lon/lat, then GetAtt's texel selection. A neighbour is always the neighbouring
+			// SCREEN pixel put through this same rule - never a step in _BiomeMap's own uv space, which is
+			// mirrored and wrapped against the screen - so a biome border stays one screen pixel wide under
+			// every projection, in geographic and pixel-space maps alike (there is no window cache of the
+			// Kopernicus map to read by pixel uv). Returns 0.0 when p is off the map (outside the
+			// projection's disc), 1.0 otherwise - a float flag, as unproject's.
+			float biomeUVAt(float2 p, out float2 uv)
 			{
 				float lon, lat;
 				float onMap = unproject(rawLonAt(p.x), rawLatAt(p.y), lon, lat);
-				uv = geoUVOf(lon, lat);
+				uv = biomeTexUV(lon, lat);
 				return onMap;
 			}
 
@@ -586,7 +614,8 @@ Shader "Hidden/SCANsat/VisualComposite"
 				float ilat = fmod(floor(lat + 270.0), 180.0);
 				float cov = decodeCoverage(float2((ilon + 0.5) / 360.0, (ilat + 0.5) / 180.0));
 
-				// Where this pixel reads the three data textures (dataUVAt's rule, with the lon/lat in hand).
+				// Where this pixel reads the two cached data textures (geographic rule, with the lon/lat in
+				// hand; biome does not read these - see biomeTexUV).
 				float2 dUV = _PixelSpace > 0.5 ? pixUV : geoUVOf(lon, lat);
 
 				// Base ScaledSpace UV for Visual (SCANmap.cs:1183-1199).
@@ -719,51 +748,60 @@ Shader "Hidden/SCANsat/VisualComposite"
 				{
 					if (covHas(cov, 3.0))
 					{
-						// _BiomeMap sourced from Kopernicus, and is inverted and shifted relative to other maps
-						float2 flippedBiomeUV = geoUVOf(lon, lat);
-						float2 biomeUV = float2(fmod(1.75 - flippedBiomeUV.x, 1.0), flippedBiomeUV.y);
-						float bIdx = tex2D(_BiomeMap, biomeUV).r;
-						// float2 tx = float2(1.0 / _BiomeMapSize.x, 1.0 / _BiomeMapSize.y);  // ↑ Biome ID between [0, 1]
+						// _BiomeMap is Kopernicus's own byte data copied verbatim into an R8 texture: each texel
+						// holds its cell's raw biome index, so .r = index/255 - NOT the fraction of the count the old
+						// _BiomeIndexTex held. Reading it as a fraction is what put every colour one LUT entry off (and
+						// only looked right on bodies whose count happened to suit the wrong scale); the index goes back
+						// to a fraction here, exactly as getBiomeIndexFraction stored it. Sampled at LOD 0 like the height
+						// pass's biomeTexel - an explicit fetch, so no derivative of the mirrored, wrapped uv can reach
+						// the sampler and bend what it returns.
+						float2 biomeUV = biomeTexUV(lon, lat);
+						float bRaw = tex2Dlod(_BiomeMap, float4(biomeUV, 0.0, 0.0)).r;
+						float zCount = max(_BiomeMapSize.z, 1.0);
+						float bIdx = floor(bRaw * 255.0 + 0.5) / zCount;   // the fraction of the count, as before
 						// Border: differs from the SCREEN pixel to the left or the row below (the CPU's mapline
-						// compare), each read through the same addressing rule as this pixel, so the border is one
-						// screen pixel wide under every projection. A neighbour off the map (outside a projection's
-						// disc) is no border.
-						// float2 uvL, uvD;
-						// float onL = dataUVAt(biomeUV - float2(tx.x, 0), uvL);
-						// float onD = dataUVAt(biomeUV - float2(0, tx.y), uvD);
-						// float bL = onL > 0.5 ? tex2D(_BiomeMap, uvL).r : bIdx;
-						// float bD = onD > 0.5 ? tex2D(_BiomeMap, uvD).r : bIdx;
+						// compare), each read through biomeUVAt - that screen-pixel-to-texel rule, never a step in
+						// _BiomeMap's own uv space, which is mirrored and wrapped against the screen. A neighbour off
+						// the map (outside a projection's disc) is no border.
+						float2 tx = float2(1.0 / _MapWidth, 1.0 / _MapHeight);
+						float2 uvL, uvD;
+						float onL = biomeUVAt(pixUV - float2(tx.x, 0), uvL);
+						float onD = biomeUVAt(pixUV - float2(0, tx.y), uvD);
+						float bL = onL > 0.5 ? floor(tex2Dlod(_BiomeMap, float4(uvL, 0.0, 0.0)).r * 255.0 + 0.5) / zCount : bIdx;
+						float bD = onD > 0.5 ? floor(tex2Dlod(_BiomeMap, float4(uvD, 0.0, 0.0)).r * 255.0 + 0.5) / zCount : bIdx;
 						// A float flag, not a bool: keep boolean results out of anything FXC can fold into a
-						// movc (see unproject).
-						float edge = 0.0;  //(abs(bIdx - bL) > 0.0001 || abs(bIdx - bD) > 0.0001) ? 1.0 : 0.0;
+						// movc (see unproject). Two indices are a hair apart or a whole biome apart - 0.0001 tells
+						// them apart at any count up to the 256 a byte can hold.
+						float edge = (abs(bIdx - bL) > 0.0001 || abs(bIdx - bD) > 0.0001) ? 1.0 : 0.0;
 						if (_ColorMode <= 0.5)
 						{
 							// Greyscale (SCANmap.getPartialMap: palette.lerp(Black, White, biome index)),
-							// with no elevation underlay. Scale biome index to sit between 0 and 1
-							// float g = (edge > 0.5 && _BiomeBorder > 0.5) ? 1.0 : bIdx;
-							col = float4(bIdx, bIdx, bIdx, 1.0);
-							// col = float4(g, g, g, 1.0);
+							// with no elevation underlay - the fraction of the count, as _BiomeIndexTex held it.
+							float g = (edge > 0.5 && _BiomeBorder > 0.5) ? 1.0 : bIdx;
+							col = float4(g, g, g, 1.0);
 						}
-						// else if (_BiomeBorder > 0.5 && edge > 0.5)
-						// {
-						// 	col = float4(1.0, 1.0, 1.0, 1.0);   // palette.White border
-						// }
+						else if (_BiomeBorder > 0.5 && edge > 0.5)
+						{
+							col = float4(1.0, 1.0, 1.0, 1.0);   // palette.White border
+						}
 						else
 						{
-							// stock mapColor (LUT by biome fraction) or low/high gradient, + grey elevation underlay
-							float4 g = tex2D(_BiomeLUT, float2(bIdx * 2.0 * (_BiomeMapSize.z - 1.0), 0.5));
+							// stock mapColor from the LUT, + grey elevation underlay. The LUT holds one texel per
+							// biome, so entry k's centre is (k + 0.5)/count - the old `bIdx + 0.5 / count` with bIdx
+							// the fraction; any other scaling of .r lands between entries and colours biomes with a
+							// neighbour's.
+							float4 g = tex2D(_BiomeLUT, float2(bIdx + 0.5 / zCount, 0.5));
 							// The underlay is palette.Grey (0.5) unless the body has terrain and this pixel's
 							// altimetry is scanned - what the CPU renderer did. An unsampled cell is 0 in the
 							// cache, so shading it anyway drags the biome colour toward black. Coverage test as
 							// in the Altimetry branch (SCANtype.Altimetry = LoRes | HiRes, "either").
-							// float eg = 0.5;
-							// if (_HasElevation > 0.5 && (covHas(cov, 0.0) || covHas(cov, 1.0)))
-							// {
-							// 	float belev = tex2D(_ElevationTex, dUV).r;
-							// 	eg = _TerrainRange > 0.0 ? saturate((belev - _TerrainMin) / _TerrainRange) : 0.5;
-							// }
-							// col = lerp(g, float4(eg, eg, eg, 1.0), _BiomeTransparency);
-							col = g;
+							float eg = 0.5;
+							if (_HasElevation > 0.5 && (covHas(cov, 0.0) || covHas(cov, 1.0)))
+							{
+								float belev = tex2D(_ElevationTex, dUV).r;
+								eg = _TerrainRange > 0.0 ? saturate((belev - _TerrainMin) / _TerrainRange) : 0.5;
+							}
+							col = lerp(g, float4(eg, eg, eg, 1.0), _BiomeTransparency);
 							col.a = 1.0;
 						}
 					}

@@ -6,6 +6,7 @@
 * Altimetry on Mirage bodies reads its heights live from the body's height tiles at composite time: pan and zoom re-colour at once instead of waiting for the settled pass's re-sample, with unlanded tiles standing in at the whole-body level.
 * Slope and Biome on Mirage bodies draw from the same live source: the height pass's per-pixel output - heights in red, the biome index fraction in blue - is rendered for every composite frame and bound as the data texture, so both modes track a pan or wheel zoom with no re-sample and no settle. The CPU caches still fill behind them for the palette range, the legend and every other source.
 * Zoom map clicks no longer jump the view: left click used to zoom out and right click to zoom in at the clicked point; right-drag panning and wheel zooming replaced them. Middle click still recentres on the clicked point.
+* Biome maps fixed up after the switch to Kopernicus's biome texture: colours come from the palette LUT at the exact entry again (the texture stores a raw index byte, not a fraction of the count - the old "multiply by 2" only worked on bodies with ~12 biomes), greyscale prints the index fraction instead of near-black bytes, white biome borders and the elevation underlay are back, and edges line up with GetAtt's texel selection - sampled at LOD 0 so nothing about the mirrored uv can warp them. See SCANVisualComposite.BiomeNotes.md next to the shader.
 
 ## 22.1 - 2026/10/12
 

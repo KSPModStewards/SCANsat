@@ -34,13 +34,19 @@
 [CmdletBinding()]
 param(
     [string]$UnityExe     = 'C:\Program Files\Unity\Editor\Unity.exe',
-    [string]$ProjectPath  = (Join-Path $PSScriptRoot 'Unity\SCANsat'),
-    [string]$LogPath      = (Join-Path $env:TEMP 'scansat-unity.log'),
+    # NOTE: under Windows PowerShell 5.1 an advanced function's ([CmdletBinding()]) param defaults are
+    # bound before $PSScriptRoot exists, so Join-Path there throws on an empty string (pwsh 7 does not).
+    # These two therefore default to '' and are resolved in the body below; pass them explicitly to override.
+    [string]$ProjectPath  = '',
+    [string]$LogPath      = '',
     [int]   $TimeoutMinutes = 20,
     [switch]$Deploy          # copy the rebuilt .scan bundles into GameData\SCANsat\Resources
 )
 
 $ErrorActionPreference = 'Stop'
+
+if (-not $ProjectPath) { $ProjectPath = Join-Path $PSScriptRoot 'Unity\SCANsat' }
+if (-not $LogPath)     { $LogPath     = Join-Path $env:TEMP 'scansat-unity.log' }
 
 if (-not (Test-Path $UnityExe))              { throw "Unity editor not found: $UnityExe" }
 if (-not (Test-Path $ProjectPath))           { throw "Unity project not found: $ProjectPath" }
