@@ -17,9 +17,9 @@
 // after any change here; the C# side sets every uniform below each frame, and a uniform the loaded
 // bundle does not know is silently ignored, so DLL and bundle can be updated independently.
 // Data-texture ORIENTATION (the geo UV mappings below) is the main thing to verify in-game - if a
-// mode is mirrored/flipped, adjust geoUVOf / biomeTexUV (same class of fix as Visual's
+// mode is mirrored/flipped, adjust geoUVOf / biomeCoords (same class of fix as Visual's
 // `fLon = 1 - fLon`). _BiomeMap does not read geoUVOf at all: it is Kopernicus/stock
-// CBAttributeMapSO data whose layout GetAtt defines, so it reads biomeTexUV instead.
+// CBAttributeMapSO data whose layout GetAtt defines, so it reads biomeCoords / biomeAt instead.
 Shader "Hidden/SCANsat/VisualComposite"
 {
 	Properties
@@ -157,7 +157,7 @@ Shader "Hidden/SCANsat/VisualComposite"
 			// Kopernicus's biome map, its byte data copied verbatim into an R8 texture: each texel holds that
 			// cell's raw biome index, so .r = index/255 - NOT a fraction of the count. The layout is what
 			// CBAttributeMapSO.GetAtt reads (column 0 at 90 E, longitude decreasing westward; row 0 south pole):
-			// see biomeTexUV for the addressing and SCANmap.biomeTexture for the copy.
+			// see biomeCoords / biomeAt for the lookup and SCANmap.biomeTexture for the copy.
 			sampler2D _BiomeMap;
 			float4 _BiomeMapSize;  // Biome Map Dimensions: x = width, y = height, z = number of biomes, w = 1 if biomes are present else 0
 			float _BiomeTransparency;
@@ -193,7 +193,7 @@ Shader "Hidden/SCANsat/VisualComposite"
 			// change or a re-centring); 1 = pixel space, the texture is the map's own window, filled per
 			// rendered pixel and read at the pixel uv (the zoom map, RPM, the small map). Biome reads no
 			// cached texture: _BiomeMap is the body's Kopernicus map whatever the source, so it always
-			// goes through biomeTexUV / biomeUVAt - geographic in both spaces.
+			// goes through biomeCoords / biomeIndexAtScreen - geographic in both spaces.
 			float _PixelSpace;
 
 			// Rows outside [_RowMin, _RowMax] (map rows, inclusive) draw _ClearColor: RPM props reserve
@@ -238,62 +238,95 @@ Shader "Hidden/SCANsat/VisualComposite"
 			// merges a bool with a float, and HLSLcc's Vulkan cross-compile fails on that ("ERROR missing
 			// components in GetBitcastOp()"); which way FXC folds it depends on unrelated code below.
 			float unproject(float lonRaw, float latRaw, out float lon, out float lat)
-			{
-				lon = 0.0;   // assigned again below; keeps FXC from flagging the outs as maybe-uninitialised
-				lat = 0.0;
-				normalizeRaw(lonRaw, latRaw);
-				lon = lonRaw;
-				lat = latRaw;
-
-				if (_Projection < 0.5)               // Rectangular
 				{
-					// identity
+					lon = 0.0;   // assigned again below; keeps FXC from flagging the outs as maybe-uninitialised
+					lat = 0.0;
+					// Orthographic WINDOW maps (the zoom map, RPM - pixel space; SCAN_UI_ZoomMap pins the projection to
+					// Orthographic) take pass 1's ortho branch's high-precision path instead of normalizeRaw + the general
+					// formula in the else below. Their raw coords are plane points about zero (centerAround offsets them by
+					// the projected centre, which is always 0 for this projection), and at deep zoom neighbouring pixels'
+					// plane coords differ by less than a float degree-fraction: normalizeRaw's fmod prologue adds 3600/1890
+					// first, rounding raw longitude onto a ~2.4e-4 deg grid and latitude onto ~1.2e-4 (wrapRaw avoids that),
+					// and the general formula's asin/atan2 chain is a different approximation of the same map than pass 1's
+					// direction build - the two could disagree by around 1e-4 deg near the projection centre, exactly where
+					// biome borders are most magnified (the max-zoom centre warp). Sharing one rule makes the rendered biome,
+					// the cached biome the legend and hover tip compare against and the night lights agree to float rounding.
+					// wrapRaw keeps the CPU's pole flips; it skips the CPU's %180 latitude wrap, which differs only for plane
+					// latitudes past +-270 deg - off-disc at every zoom level SCANsat allows (the disc is +-86 deg of plane).
+					// Off-disc pixels come out NaN and fail the shared range check below, as the general path's back-hemisphere
+					// case does. One exit for both paths (HEAD's ortho branch returned early; this keeps the function's
+					// shape familiar).
+					if (_PixelSpace > 0.5 && _Projection > 2.5)
+					{
+						wrapRaw(lonRaw, latRaw);
+						float x = lonRaw * DEG2RAD / 1.5;
+						float y = latRaw * DEG2RAD / 1.5;
+						// The plane point as a direction (sqrt of a negative is NaN off the disc), then its longitude as an angle
+						// from the centre's meridian - small, so atan2 keeps it to float precision - and its latitude against the
+						// distance from the axis (fragHeights' ortho branch).
+						float3 d = sqrt(1.0 - (x * x + y * y)) * _OrthoCentre.xyz + x * _OrthoEast.xyz + y * _OrthoNorth.xyz;
+						float along = dot(d, _OrthoMeridian.xyz);
+						float east = dot(d, _OrthoEast.xyz);
+						lon = _CenteredLon + atan2(east, along) * RAD2DEG;
+						lat = atan2(d.y, sqrt(along * along + east * east)) * RAD2DEG;
+						if (lon >= 180.0)
+							lon -= 360.0;
+						else if (lon < -180.0)
+							lon += 360.0;
+					}
+					else
+					{
+						normalizeRaw(lonRaw, latRaw);
+						lon = lonRaw;
+						lat = latRaw;
+						if (_Projection < 0.5)               // Rectangular
+						{
+							// identity
+						}
+						else if (_Projection < 1.5)          // KavrayskiyVII (lat unchanged)
+						{
+							float lonr = DEG2RAD * lonRaw;
+							float latr = DEG2RAD * latRaw;
+							lon = RAD2DEG * (lonr / sqrt(SCAN_PI * SCAN_PI / 3.0 - latr * latr) * 2.0 * SCAN_PI / 3.0);
+							lat = latRaw;
+						}
+						else if (_Projection < 2.5)          // Polar
+						{
+							float lonr = DEG2RAD * lonRaw;
+							float latr = DEG2RAD * latRaw;
+							float lat0 = SCAN_PI / 2.0;
+							if (lonr < 0.0) { lonr += SCAN_PI / 2.0; lat0 = -SCAN_PI / 2.0; }
+							else { lonr -= SCAN_PI / 2.0; }
+							lonr /= 1.3;
+							latr /= 1.3;
+							float p = sqrt(lonr * lonr + latr * latr);
+							float c = asin(p);
+							float gl = atan2(lonr * sin(c), p * cos(lat0) * cos(c) - latr * sin(lat0) * sin(c));
+							gl = fmod(RAD2DEG * gl + 180.0, 360.0) - 180.0;
+							if (gl <= -180.0) gl = -180.0;
+							lon = gl;
+							lat = RAD2DEG * asin(cos(c) * sin(lat0) + (latr * sin(c) * cos(lat0)) / p);
+						}
+						else                                  // Orthographic on a geographic cache: the general way
+						{
+							float lonr = DEG2RAD * lonRaw;
+							float latr = DEG2RAD * latRaw;
+							float centerLon = DEG2RAD * _CenteredLon;
+							float centerLat = DEG2RAD * _CenteredLat;
+							float p2 = sqrt(lonr * lonr + latr * latr);
+							float c2 = asin(p2 / 1.5);
+							if (cos(c2) < 0.0) return 0.0;   // back hemisphere
+							float gl = centerLon + atan2(lonr * sin(c2), p2 * cos(c2) * cos(centerLat) - latr * sin(c2) * sin(centerLat));
+							gl = fmod(RAD2DEG * gl + 180.0, 360.0) - 180.0;
+							if (gl <= -180.0) gl += 360.0;
+							lon = gl;
+							lat = RAD2DEG * asin(cos(c2) * sin(centerLat) + (latr * sin(c2) * cos(centerLat)) / p2);
+						}
+					}
+					// Written so a NaN fails too: FXC compiles under fast-math and may drop isnan(), and every comparison with
+					// NaN is false, so "NaN or out of range -> false" has to be one positive test. Both paths land here.
+					return (lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0) ? 1.0 : 0.0;
 				}
-				else if (_Projection < 1.5)          // KavrayskiyVII (lat unchanged)
-				{
-					float lonr = DEG2RAD * lonRaw;
-					float latr = DEG2RAD * latRaw;
-					lon = RAD2DEG * (lonr / sqrt(SCAN_PI * SCAN_PI / 3.0 - latr * latr) * 2.0 * SCAN_PI / 3.0);
-					lat = latRaw;
-				}
-				else if (_Projection < 2.5)          // Polar
-				{
-					float lonr = DEG2RAD * lonRaw;
-					float latr = DEG2RAD * latRaw;
-					float lat0 = SCAN_PI / 2.0;
-					if (lonr < 0.0) { lonr += SCAN_PI / 2.0; lat0 = -SCAN_PI / 2.0; }
-					else { lonr -= SCAN_PI / 2.0; }
-					lonr /= 1.3;
-					latr /= 1.3;
-					float p = sqrt(lonr * lonr + latr * latr);
-					float c = asin(p);
-					float gl = atan2(lonr * sin(c), p * cos(lat0) * cos(c) - latr * sin(lat0) * sin(c));
-					gl = fmod(RAD2DEG * gl + 180.0, 360.0) - 180.0;
-					if (gl <= -180.0) gl = -180.0;
-					lon = gl;
-					lat = RAD2DEG * asin(cos(c) * sin(lat0) + (latr * sin(c) * cos(lat0)) / p);
-				}
-				else                                  // Orthographic
-				{
-					float lonr = DEG2RAD * lonRaw;
-					float latr = DEG2RAD * latRaw;
-					float centerLon = DEG2RAD * _CenteredLon;
-					float centerLat = DEG2RAD * _CenteredLat;
-					float p2 = sqrt(lonr * lonr + latr * latr);
-					float c2 = asin(p2 / 1.5);
-					if (cos(c2) < 0.0) return 0.0;   // back hemisphere
-					float gl = centerLon + atan2(lonr * sin(c2), p2 * cos(c2) * cos(centerLat) - latr * sin(c2) * sin(centerLat));
-					gl = fmod(RAD2DEG * gl + 180.0, 360.0) - 180.0;
-					if (gl <= -180.0) gl += 360.0;
-					lon = gl;
-					lat = RAD2DEG * asin(cos(c2) * sin(centerLat) + (latr * sin(c2) * cos(centerLat)) / p2);
-				}
-
-				// Written so a NaN fails too: FXC compiles under fast-math and may drop isnan(), and every
-				// comparison with NaN is false, so "NaN or out of range -> false" has to be one positive test.
-				return (lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0) ? 1.0 : 0.0;
-			}
-
 			// SCANcolorUtil.ConvertToGrayscale weights.
 			float3 grayscale(float3 c)
 			{
@@ -537,39 +570,110 @@ Shader "Hidden/SCANsat/VisualComposite"
 				return float2(saturate((lon + 180.0) / 360.0), saturate((lat + 90.0) / 180.0));
 			}
 
-			// Where a lon/lat reads _BiomeMap: the texel CBAttributeMapSO.GetAtt picks (stock and
-			// KopernicusCBAttributeMapSO alike - GetPixelBiome / GetBilinearCoordinates), the same rule the
-			// height pass's biomeCoords applies and that the old CPU path got its indices from
-			// (SCANUtil.getBiomeIndexFraction -> body.BiomeMap.GetAtt). GetAtt turns longitude so it starts
-			// at 90 E, wraps it into [0,360), then reads x = 1 - lon'/360 and y = lat/180 + 0.5: column 0 of
-			// the map sits at 90 degrees east with columns increasing westward (KSP's planet-texture layout)
-			// and row 0 is the south pole - mirrored in x and shifted against an equirect (lon+180)/360 grid,
-			// which is why _BiomeMap reads this turn where every other geographic texture reads geoUVOf.
-			// Returned as a uv, not texels: point filtering then lands on exactly the texel GetBilinear-
-			// Coordinates' floor() would index, wraps at the dateline like its maxX = 0 does, and clamps at
-			// the poles as its y clamp does.
-			float2 biomeTexUV(float lon, float lat)
+			// ---- The Kopernicus/stock GetAtt biome lookup, written out once for every pass ----
+			//
+			// How KSP answers "which biome is at lon/lat" (CelestialBody.BiomeMap.GetAtt - what the hover tip and
+			// SCANUtil.getBiomeIndexFraction call), decompiled from KopernicusCBAttributeMapSO to get it right.
+			// GetPixelBiome(x, y), x/y as GetBilinearCoordinates makes them (biomeCoords below):
+			//
+			//   b1..b4 = the four surrounding texels' raw biome index bytes - (minX,minY), (maxX,minY), (minX,maxY),
+			//            (maxX,maxY); maxX wraps to 0 at the dateline, maxY clamps at the pole
+			//   if all four are equal: that index. Otherwise blend them as numbers -
+			//            v = lerp(lerp(b1,b2,midX), lerp(b3,b4,midY), midY) - and take the index nearest v, first in
+			//            (b1, b2, b3, b4) order on a tie (each comparison is a strict <).
+			//
+			// So GetAtt does NOT simply return the texel under the point: near a border the blended value can sit
+			// closer to a neighbouring texel's index than its own, and the selection flips part-way INTO a texel -
+			// the boundary within a texel moves with midX/midY. A nearest-texel read (one point sample) therefore
+			// disagrees with GetAtt along every biome border by up to half a texel; at deep zoom one texel spans many
+			// screen pixels, so against the hover tip - and against anything that sampled GetAtt per pixel (the old
+			// CPU renderer, the legend) - the disagreement is plainly visible. Both passes now go through
+			// biomeAt/biomeCoords below: pass 0's Biome branch included, which used to point-sample a single texel
+			// while pass 1 blended all four.
+			//
+			// (Stock CBAttributeMapSO.GetAtt, for the record, blends differently: it bilinearly blends the four corner
+			// COLORS and returns the attribute whose mapColor is nearest that blend - with a notNear filter over
+			// attributes absent from all four corners. SCANmap.biomeTexture only accepts Kopernicus maps into
+			// _BiomeMap, so this shader never meets one; were it ever to, the colour-space rule would be what to
+			// implement instead.)
+
+			// One texel of _BiomeMap's raw index byte as a number. R8 stores index/255; an explicit LOD-0 fetch on
+			// the point-filtered, mip-less texture, so no derivative of the mirrored, wrapped uv can reach the
+			// sampler and bend what it returns (the old tex2D's screen-space derivatives made driver state part of
+			// the read - see SCANVisualComposite.BiomeNotes.md).
+			float biomeTexel(float x, float y)
+			{
+				return floor(tex2Dlod(_BiomeMap, float4((x + 0.5) / _BiomeMapSize.x, (y + 0.5) / _BiomeMapSize.y, 0.0, 0.0)).r * 255.0 + 0.5);
+			}
+
+			// The biome at a point of the biome map, in texels, exactly as GetPixelBiome picks it (see above), as a
+			// fraction of the biome count - what getBiomeIndexFraction stored and the LUT is indexed by.
+			float biomeAt(float cx, float cy)
+			{
+				float minX = floor(cx);
+				float minY = floor(cy);
+				float midX = cx - minX;
+				float midY = cy - minY;
+				float maxX = minX + 1.0 >= _BiomeMapSize.x ? 0.0 : minX + 1.0;
+				float maxY = min(minY + 1.0, _BiomeMapSize.y - 1.0);
+				float b1 = biomeTexel(minX, minY);
+				float b2 = biomeTexel(maxX, minY);
+				float b3 = biomeTexel(minX, maxY);
+				float b4 = biomeTexel(maxX, maxY);
+				float b = b1;
+				if (!(b1 == b2 && b1 == b3 && b1 == b4))
+				{
+					float rowA = b1 + (b2 - b1) * midX;
+					float rowB = b3 + (b4 - b3) * midX;
+					float blend = rowA + (rowB - rowA) * midY;
+					float best = (b1 - blend) * (b1 - blend);
+					float d2 = (b2 - blend) * (b2 - blend);
+					if (d2 < best) { best = d2; b = b2; }
+					d2 = (b3 - blend) * (b3 - blend);
+					if (d2 < best) { best = d2; b = b3; }
+					d2 = (b4 - blend) * (b4 - blend);
+					if (d2 < best) { b = b4; }
+				}
+
+				return b / max(_BiomeMapSize.z, 1.0);
+			}
+
+			// A lon/lat in degrees to biome map texels, as GetAtt and GetBilinearCoordinates make them (in degrees,
+			// which loses less than radians would: the turn from 90 E, then the map's x). Column 0 of the map sits at
+			// 90 degrees east with columns increasing westward (KSP's planet-texture layout) and row 0 is the south
+			// pole - mirrored in x and shifted against an equirect (lon+180)/360 grid, which is why _BiomeMap reads
+			// this turn where every other geographic texture reads geoUVOf. The y clamp at 0.99999994 is
+			// Utility.BitDecrement(1.0), Kopernicus's "less than one" for the pole; floor() then lands on exactly the
+			// texel GetBilinearCoordinates' minX/minY would index, wraps at the dateline like its maxX = 0 does, and
+			// clamps at the poles as its maxY clamp does.
+			float2 biomeCoords(float lon, float lat)
 			{
 				float turn = (lon - 90.0) / 360.0;
 				turn -= floor(turn);
-				float u = 1.0 - turn;
-				u -= floor(u);
-				return float2(u, saturate(lat / 180.0 + 0.5));
+				float x = 1.0 - turn;
+				x = abs(x - floor(x));
+				float y = lat / 180.0 + 0.5;
+				y = y >= 1.0 ? 0.99999994 : max(y, 0.0);
+				return float2(x * _BiomeMapSize.x, y * _BiomeMapSize.y);
 			}
 
-			// The biome map's uv for a SCREEN pixel p, through the same rule as this pixel's own read:
-			// unproject to lon/lat, then GetAtt's texel selection. A neighbour is always the neighbouring
-			// SCREEN pixel put through this same rule - never a step in _BiomeMap's own uv space, which is
-			// mirrored and wrapped against the screen - so a biome border stays one screen pixel wide under
-			// every projection, in geographic and pixel-space maps alike (there is no window cache of the
-			// Kopernicus map to read by pixel uv). Returns 0.0 when p is off the map (outside the
-			// projection's disc), 1.0 otherwise - a float flag, as unproject's.
-			float biomeUVAt(float2 p, out float2 uv)
+			// The GetAtt-interpolated biome fraction at a SCREEN pixel p: unproject to lon/lat, then the rule above.
+			// A neighbour is always the neighbouring SCREEN pixel put through this same rule - never a step in
+			// _BiomeMap's own uv space, which is mirrored and wrapped against the screen - so a biome border stays one
+			// screen pixel wide under every projection, in geographic and pixel-space maps alike (there is no window
+			// cache of the Kopernicus map to read by pixel uv), and follows GetAtt's selection curves rather than the
+			// texel grid. Returns -1.0 when p is off the map (outside a projection's disc) - a fraction is never
+			// negative, so it doubles as the flag; no out parameter for the call sites' sake (HEAD's biomeUVAt passed
+			// one through uninitialized locals and was fine). This shader's FXC emits false "potentially uninitialized
+			// variable" warnings on unproject/mirageLocateDir/mirageSample once anything is added to these units -
+			// bisection-verified, see BiomeNotes.md section 5; they are not about this code.
+			float biomeIndexAtScreen(float2 p)
 			{
 				float lon, lat;
-				float onMap = unproject(rawLonAt(p.x), rawLatAt(p.y), lon, lat);
-				uv = biomeTexUV(lon, lat);
-				return onMap;
+				if (unproject(rawLonAt(p.x), rawLatAt(p.y), lon, lat) < 0.5)
+					return -1.0;
+				float2 c = biomeCoords(lon, lat);
+				return biomeAt(c.x, c.y);
 			}
 
 		ENDCG
@@ -615,7 +719,7 @@ Shader "Hidden/SCANsat/VisualComposite"
 				float cov = decodeCoverage(float2((ilon + 0.5) / 360.0, (ilat + 0.5) / 180.0));
 
 				// Where this pixel reads the two cached data textures (geographic rule, with the lon/lat in
-				// hand; biome does not read these - see biomeTexUV).
+				// hand; biome does not read these - see biomeCoords).
 				float2 dUV = _PixelSpace > 0.5 ? pixUV : geoUVOf(lon, lat);
 
 				// Base ScaledSpace UV for Visual (SCANmap.cs:1183-1199).
@@ -751,24 +855,27 @@ Shader "Hidden/SCANsat/VisualComposite"
 						// _BiomeMap is Kopernicus's own byte data copied verbatim into an R8 texture: each texel
 						// holds its cell's raw biome index, so .r = index/255 - NOT the fraction of the count the old
 						// _BiomeIndexTex held. Reading it as a fraction is what put every colour one LUT entry off (and
-						// only looked right on bodies whose count happened to suit the wrong scale); the index goes back
-						// to a fraction here, exactly as getBiomeIndexFraction stored it. Sampled at LOD 0 like the height
-						// pass's biomeTexel - an explicit fetch, so no derivative of the mirrored, wrapped uv can reach
-						// the sampler and bend what it returns.
-						float2 biomeUV = biomeTexUV(lon, lat);
-						float bRaw = tex2Dlod(_BiomeMap, float4(biomeUV, 0.0, 0.0)).r;
+						// only looked right on bodies whose count happened to suit the wrong scale); biomeAt recovers
+						// the index and turns it back into a fraction, exactly as getBiomeIndexFraction stored it -
+						// picking it the way Kopernicus's GetPixelBiome does (shared helpers above: blend the four
+						// surrounding texels' indices, take the one nearest the blend). This branch used to point-sample
+						// a single texel - nearest selection - while pass 1 blended all four, so the map's borders sat on
+						// texel edges and disagreed with GetAtt (the hover tip, the CPU caches, the legend) by up to half
+						// a texel along every border; at deep zoom one texel spans many screen pixels, so that showed.
+						float2 biomeTexels = biomeCoords(lon, lat);
 						float zCount = max(_BiomeMapSize.z, 1.0);
-						float bIdx = floor(bRaw * 255.0 + 0.5) / zCount;   // the fraction of the count, as before
+						float bIdx = biomeAt(biomeTexels.x, biomeTexels.y);   // the fraction of the count, as before
 						// Border: differs from the SCREEN pixel to the left or the row below (the CPU's mapline
-						// compare), each read through biomeUVAt - that screen-pixel-to-texel rule, never a step in
-						// _BiomeMap's own uv space, which is mirrored and wrapped against the screen. A neighbour off
-						// the map (outside a projection's disc) is no border.
+						// compare), each neighbour through biomeIndexAtScreen - unproject, then this same GetAtt rule,
+						// never a step in _BiomeMap's own uv space, which is mirrored and wrapped against the screen.
+						// Borders therefore follow GetAtt's selection curves rather than the texel grid, and stay one
+						// screen pixel wide under every projection. A neighbour off the map (outside a projection's
+						// disc) is no border.
 						float2 tx = float2(1.0 / _MapWidth, 1.0 / _MapHeight);
-						float2 uvL, uvD;
-						float onL = biomeUVAt(pixUV - float2(tx.x, 0), uvL);
-						float onD = biomeUVAt(pixUV - float2(0, tx.y), uvD);
-						float bL = onL > 0.5 ? floor(tex2Dlod(_BiomeMap, float4(uvL, 0.0, 0.0)).r * 255.0 + 0.5) / zCount : bIdx;
-						float bD = onD > 0.5 ? floor(tex2Dlod(_BiomeMap, float4(uvD, 0.0, 0.0)).r * 255.0 + 0.5) / zCount : bIdx;
+						float bL = biomeIndexAtScreen(pixUV - float2(tx.x, 0));
+						float bD = biomeIndexAtScreen(pixUV - float2(0, tx.y));
+						bL = bL < 0.0 ? bIdx : bL;   // a neighbour off the map (outside a projection's disc) is no border
+						bD = bD < 0.0 ? bIdx : bD;
 						// A float flag, not a bool: keep boolean results out of anything FXC can fold into a
 						// movc (see unproject). Two indices are a hair apart or a whole biome apart - 0.0001 tells
 						// them apart at any count up to the 256 a byte can hold.
@@ -911,57 +1018,6 @@ Shader "Hidden/SCANsat/VisualComposite"
 			#pragma vertex vert_img
 			#pragma fragment fragHeights
 			#pragma target 3.0
-
-			float biomeTexel(float x, float y)
-			{
-				return floor(tex2Dlod(_BiomeMap, float4((x + 0.5) / _BiomeMapSize.x, (y + 0.5) / _BiomeMapSize.y, 0.0, 0.0)).r * 255.0 + 0.5);
-			}
-
-			// The biome at a point of the biome map, in texels, the way Kopernicus's GetAtt picks it: the four
-			// texels' biome indices, and where they differ the one nearest their bilinear blend (the first in
-			// (min, min), (max, min), (min, max), (max, max) order on a tie). As a fraction of the biome count.
-			float biomeAt(float cx, float cy)
-			{
-				float minX = floor(cx);
-				float minY = floor(cy);
-				float midX = cx - minX;
-				float midY = cy - minY;
-				float maxX = minX + 1.0 >= _BiomeMapSize.x ? 0.0 : minX + 1.0;
-				float maxY = min(minY + 1.0, _BiomeMapSize.y - 1.0);
-				float b1 = biomeTexel(minX, minY);
-				float b2 = biomeTexel(maxX, minY);
-				float b3 = biomeTexel(minX, maxY);
-				float b4 = biomeTexel(maxX, maxY);
-				float b = b1;
-				if (!(b1 == b2 && b1 == b3 && b1 == b4))
-				{
-					float rowA = b1 + (b2 - b1) * midX;
-					float rowB = b3 + (b4 - b3) * midX;
-					float blend = rowA + (rowB - rowA) * midY;
-					float best = (b1 - blend) * (b1 - blend);
-					float d2 = (b2 - blend) * (b2 - blend);
-					if (d2 < best) { best = d2; b = b2; }
-					d2 = (b3 - blend) * (b3 - blend);
-					if (d2 < best) { best = d2; b = b3; }
-					d2 = (b4 - blend) * (b4 - blend);
-					if (d2 < best) { b = b4; }
-				}
-
-				return b / _BiomeMapSize.z;
-			}
-
-			// A lon/lat in degrees to biome map texels, as GetAtt and GetBilinearCoordinates make them
-			// (in degrees, which loses less than radians would: the turn from 90 E, then the map's x)
-			float2 biomeCoords(float lon, float lat)
-			{
-				float turn = (lon - 90.0) / 360.0;
-				turn -= floor(turn);
-				float x = 1.0 - turn;
-				x = abs(x - floor(x));
-				float y = lat / 180.0 + 0.5;
-				y = y >= 1.0 ? 0.99999994 : max(y, 0.0);
-				return float2(x * _BiomeMapSize.x, y * _BiomeMapSize.y);
-			}
 
 			float4 fragHeights(v2f_img i) : SV_Target
 			{

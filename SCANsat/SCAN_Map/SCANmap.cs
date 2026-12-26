@@ -1410,6 +1410,7 @@ namespace SCANsat.SCAN_Map
 			compositeMaterial.SetFloat("_Projection", (float)(int)projection);
 			compositeMaterial.SetFloat("_CenteredLon", (float)centeredLong);
 			compositeMaterial.SetFloat("_CenteredLat", (float)centeredLat);
+			setOrthoBasis(compositeMaterial);   // the shader's high-precision pixel-space ortho unproject reads these
 			compositeMaterial.SetFloat("_ColorMode", colorMap ? 1f : 0f);
 			compositeMaterial.SetFloat("_HasNormal", normalTex != null || mirageShaded ? 1f : 0f);
 			compositeMaterial.SetFloat("_NormalYChannel", normalYChannel);
@@ -3078,11 +3079,23 @@ namespace SCANsat.SCAN_Map
 			heightMaterial.SetTexture("_HeightColumns", coordinateTable(ref heightColumns, columns));
 			heightMaterial.SetTexture("_HeightRows", coordinateTable(ref heightRows, rows));
 
+			setOrthoBasis(heightMaterial);
+		}
+
+		// An orthographic window's centre and the east and north there, which turn its plane points into
+		// directions with no trig at all - SCANVisualComposite's unproject (pass 0) takes this path for a
+		// pixel-space ortho window instead of normalizeRaw + the general formula, so the rendered biome,
+		// the height pass's cached one and the night lights agree near the projection centre where deep
+		// zoom magnifies every border. Set on both materials from the same centredLong/centeredLat; a
+		// re-framed one-off render (renderAt / the Visual export) keeps the last composite's, which is
+		// the same window at more pixels.
+		private void setOrthoBasis(Material mat)
+		{
 			double lon0 = Mathf.Deg2Rad * centeredLong, lat0 = Mathf.Deg2Rad * centeredLat;
-			heightMaterial.SetVector("_OrthoCentre", new Vector4((float)(Math.Cos(lat0) * Math.Cos(lon0)), (float)Math.Sin(lat0), (float)(Math.Cos(lat0) * Math.Sin(lon0)), 0f));
-			heightMaterial.SetVector("_OrthoEast", new Vector4((float)-Math.Sin(lon0), 0f, (float)Math.Cos(lon0), 0f));
-			heightMaterial.SetVector("_OrthoNorth", new Vector4((float)(-Math.Sin(lat0) * Math.Cos(lon0)), (float)Math.Cos(lat0), (float)(-Math.Sin(lat0) * Math.Sin(lon0)), 0f));
-			heightMaterial.SetVector("_OrthoMeridian", new Vector4((float)Math.Cos(lon0), 0f, (float)Math.Sin(lon0), 0f));
+			mat.SetVector("_OrthoCentre", new Vector4((float)(Math.Cos(lat0) * Math.Cos(lon0)), (float)Math.Sin(lat0), (float)(Math.Cos(lat0) * Math.Sin(lon0)), 0f));
+			mat.SetVector("_OrthoEast", new Vector4((float)-Math.Sin(lon0), 0f, (float)Math.Cos(lon0), 0f));
+			mat.SetVector("_OrthoNorth", new Vector4((float)(-Math.Sin(lat0) * Math.Cos(lon0)), (float)Math.Cos(lat0), (float)(-Math.Sin(lat0) * Math.Sin(lon0)), 0f));
+			mat.SetVector("_OrthoMeridian", new Vector4((float)Math.Cos(lon0), 0f, (float)Math.Sin(lon0), 0f));
 		}
 
 		private static readonly Dictionary<CelestialBody, Texture2D> biomeTextures = new Dictionary<CelestialBody, Texture2D>();
