@@ -86,8 +86,6 @@ Shader "Hidden/SCANsat/VisualComposite"
 			float _LonOffset;
 			float _LatOffset;
 			float _Projection;      // 0 Rectangular, 1 KavrayskiyVII, 2 Polar, 3 Orthographic
-			float _CenteredLon;
-			float _CenteredLat;
 
 			float _MapMode;         // 0 Altimetry, 1 Slope, 2 Biome, 3 Visual (mapType enum)
 
@@ -139,6 +137,8 @@ Shader "Hidden/SCANsat/VisualComposite"
 			sampler2D _HeightColumns;
 			sampler2D _HeightRows;
 
+			// Orthogonal projection indicators
+			float _CenteredLon;
 			float4 _OrthoCentre;
 			float4 _OrthoEast;
 			float4 _OrthoNorth;
@@ -214,23 +214,14 @@ Shader "Hidden/SCANsat/VisualComposite"
 			static const float DEG2RAD = 0.0174532925199433;
 			static const float RAD2DEG = 57.2957795130823;
 
-			// SCANmap.unprojectLongitude/unprojectLatitude prologue + normalization.
+			// Ensure lat / lon always in the range [-90.0, 90.0] and [-180.0, 180.0] respectively.
+			// Supports rotations over the poles. Keeps float precision where possible.
 			void normalizeRaw(inout float lon, inout float lat)
 			{
-				if (lat > 90.0) { lat = 180.0 - lat; lon += 180.0; }
-				else if (lat < -90.0) { lat = -180.0 - lat; lon += 180.0; }
-				lon = fmod(lon + 3600.0 + 180.0, 360.0) - 180.0;
-				lat = fmod(lat + 1800.0 + 90.0, 180.0) - 90.0;
-			}
-
-			// normalizeRaw for the height pass, without its rounding: adding 3600 before the fmod leaves a float
-			// 1/4096 of a degree, a sizeable share of a deep tile's texel. A coordinate in range is left exactly as
-			// it is, as the CPU's double arithmetic leaves it.
-			void wrapRaw(inout float lon, inout float lat)
-			{
-				if (lat > 90.0) { lat = 180.0 - lat; lon += 180.0; }
-				else if (lat < -90.0) { lat = -180.0 - lat; lon += 180.0; }
-				lon -= 360.0 * floor((lon + 180.0) / 360.0);
+				if (lat > 90.0) { lat = 90.0 - fmod(90.0 + lat, 180.0); lon += 180.0; }
+				else if (lat < -90.0) { lat = -90.0 + fmod(90.0 - lat, 180.0); lon += 180.0; }
+				lon = fmod(lon + 180.0, 360.0) - 180.0;  // Ensures lon > 180.0 is brought back in bounds.
+				if (lon < -180.0) { lon = 180.0 - fmod(180.0 - lon, 360.0); }
 			}
 
 			// Pixel raw coords -> geographic lon/lat (degrees). Returns 0.0 for out-of-disc pixels, else 1.0.
@@ -238,95 +229,61 @@ Shader "Hidden/SCANsat/VisualComposite"
 			// merges a bool with a float, and HLSLcc's Vulkan cross-compile fails on that ("ERROR missing
 			// components in GetBitcastOp()"); which way FXC folds it depends on unrelated code below.
 			float unproject(float lonRaw, float latRaw, out float lon, out float lat)
+			{
+				normalizeRaw(lonRaw, latRaw);
+				lon = lonRaw;
+				lat = latRaw;
+
+				if (_Projection < 0.5)			// Rectangular
 				{
-					lon = 0.0;   // assigned again below; keeps FXC from flagging the outs as maybe-uninitialised
-					lat = 0.0;
-					// Orthographic WINDOW maps (the zoom map, RPM - pixel space; SCAN_UI_ZoomMap pins the projection to
-					// Orthographic) take pass 1's ortho branch's high-precision path instead of normalizeRaw + the general
-					// formula in the else below. Their raw coords are plane points about zero (centerAround offsets them by
-					// the projected centre, which is always 0 for this projection), and at deep zoom neighbouring pixels'
-					// plane coords differ by less than a float degree-fraction: normalizeRaw's fmod prologue adds 3600/1890
-					// first, rounding raw longitude onto a ~2.4e-4 deg grid and latitude onto ~1.2e-4 (wrapRaw avoids that),
-					// and the general formula's asin/atan2 chain is a different approximation of the same map than pass 1's
-					// direction build - the two could disagree by around 1e-4 deg near the projection centre, exactly where
-					// biome borders are most magnified (the max-zoom centre warp). Sharing one rule makes the rendered biome,
-					// the cached biome the legend and hover tip compare against and the night lights agree to float rounding.
-					// wrapRaw keeps the CPU's pole flips; it skips the CPU's %180 latitude wrap, which differs only for plane
-					// latitudes past +-270 deg - off-disc at every zoom level SCANsat allows (the disc is +-86 deg of plane).
-					// Off-disc pixels come out NaN and fail the shared range check below, as the general path's back-hemisphere
-					// case does. One exit for both paths (HEAD's ortho branch returned early; this keeps the function's
-					// shape familiar).
-					if (_PixelSpace > 0.5 && _Projection > 2.5)
-					{
-						wrapRaw(lonRaw, latRaw);
-						float x = lonRaw * DEG2RAD / 1.5;
-						float y = latRaw * DEG2RAD / 1.5;
-						// The plane point as a direction (sqrt of a negative is NaN off the disc), then its longitude as an angle
-						// from the centre's meridian - small, so atan2 keeps it to float precision - and its latitude against the
-						// distance from the axis (fragHeights' ortho branch).
-						float3 d = sqrt(1.0 - (x * x + y * y)) * _OrthoCentre.xyz + x * _OrthoEast.xyz + y * _OrthoNorth.xyz;
-						float along = dot(d, _OrthoMeridian.xyz);
-						float east = dot(d, _OrthoEast.xyz);
-						lon = _CenteredLon + atan2(east, along) * RAD2DEG;
-						lat = atan2(d.y, sqrt(along * along + east * east)) * RAD2DEG;
-						if (lon >= 180.0)
-							lon -= 360.0;
-						else if (lon < -180.0)
-							lon += 360.0;
-					}
-					else
-					{
-						normalizeRaw(lonRaw, latRaw);
-						lon = lonRaw;
-						lat = latRaw;
-						if (_Projection < 0.5)               // Rectangular
-						{
-							// identity
-						}
-						else if (_Projection < 1.5)          // KavrayskiyVII (lat unchanged)
-						{
-							float lonr = DEG2RAD * lonRaw;
-							float latr = DEG2RAD * latRaw;
-							lon = RAD2DEG * (lonr / sqrt(SCAN_PI * SCAN_PI / 3.0 - latr * latr) * 2.0 * SCAN_PI / 3.0);
-							lat = latRaw;
-						}
-						else if (_Projection < 2.5)          // Polar
-						{
-							float lonr = DEG2RAD * lonRaw;
-							float latr = DEG2RAD * latRaw;
-							float lat0 = SCAN_PI / 2.0;
-							if (lonr < 0.0) { lonr += SCAN_PI / 2.0; lat0 = -SCAN_PI / 2.0; }
-							else { lonr -= SCAN_PI / 2.0; }
-							lonr /= 1.3;
-							latr /= 1.3;
-							float p = sqrt(lonr * lonr + latr * latr);
-							float c = asin(p);
-							float gl = atan2(lonr * sin(c), p * cos(lat0) * cos(c) - latr * sin(lat0) * sin(c));
-							gl = fmod(RAD2DEG * gl + 180.0, 360.0) - 180.0;
-							if (gl <= -180.0) gl = -180.0;
-							lon = gl;
-							lat = RAD2DEG * asin(cos(c) * sin(lat0) + (latr * sin(c) * cos(lat0)) / p);
-						}
-						else                                  // Orthographic on a geographic cache: the general way
-						{
-							float lonr = DEG2RAD * lonRaw;
-							float latr = DEG2RAD * latRaw;
-							float centerLon = DEG2RAD * _CenteredLon;
-							float centerLat = DEG2RAD * _CenteredLat;
-							float p2 = sqrt(lonr * lonr + latr * latr);
-							float c2 = asin(p2 / 1.5);
-							if (cos(c2) < 0.0) return 0.0;   // back hemisphere
-							float gl = centerLon + atan2(lonr * sin(c2), p2 * cos(c2) * cos(centerLat) - latr * sin(c2) * sin(centerLat));
-							gl = fmod(RAD2DEG * gl + 180.0, 360.0) - 180.0;
-							if (gl <= -180.0) gl += 360.0;
-							lon = gl;
-							lat = RAD2DEG * asin(cos(c2) * sin(centerLat) + (latr * sin(c2) * cos(centerLat)) / p2);
-						}
-					}
-					// Written so a NaN fails too: FXC compiles under fast-math and may drop isnan(), and every comparison with
-					// NaN is false, so "NaN or out of range -> false" has to be one positive test. Both paths land here.
-					return (lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0) ? 1.0 : 0.0;
+					// Projection is 1:1 and normalize always forces values to be on-sphere
 				}
+				else if (_Projection < 1.5)			// KavrayskiyVII (lat unchanged)
+				{
+					float lonr = DEG2RAD * lonRaw;
+					float latr = DEG2RAD * latRaw;
+					lon = RAD2DEG * (lonr / sqrt(SCAN_PI * SCAN_PI / 3.0 - latr * latr) * 2.0 * SCAN_PI / 3.0);
+					lat = latRaw;
+				}
+				else if (_Projection < 2.5)		// Polar
+				{
+					float lonr = DEG2RAD * lonRaw;
+					float latr = DEG2RAD * latRaw;
+					float lat0 = SCAN_PI / 2.0;
+					if (lonr < 0.0) { lonr += SCAN_PI / 2.0; lat0 = -SCAN_PI / 2.0; }
+					else { lonr -= SCAN_PI / 2.0; }
+					lonr /= 1.3;
+					latr /= 1.3;
+					float p = sqrt(lonr * lonr + latr * latr);
+					float c = asin(p);
+					float gl = atan2(lonr * sin(c), p * cos(lat0) * cos(c) - latr * sin(lat0) * sin(c));
+					gl = fmod(RAD2DEG * gl + 180.0, 360.0) - 180.0;
+					if (gl <= -180.0) { gl = -180.0; }
+					lon = gl;
+					lat = RAD2DEG * asin(cos(c) * sin(lat0) + (latr * sin(c) * cos(lat0)) / p);
+				}
+				else							// Orthographic (plane distance 1.5)
+				{
+					float x = lonRaw * DEG2RAD / 1.5;
+					float y = latRaw * DEG2RAD / 1.5;
+					float c = x * x + y * y;  // c > 1 represents a point off the disk
+					if (c > 1.0)
+					{
+						return 0.0;  // Value outside the projection.
+					}
+
+					float3 d = sqrt(1.0 - c) * _OrthoCentre.xyz + x * _OrthoEast.xyz + y * _OrthoNorth.xyz;
+					float along = dot(d, _OrthoMeridian.xyz);
+					float east = dot(d, _OrthoEast.xyz);
+					lon = _CenteredLon + atan2(east, along) * RAD2DEG;
+					lat = atan2(d.y, sqrt(along * along + east * east)) * RAD2DEG;
+					normalizeRaw(lon, lat);
+				}
+
+				// Every comparison with NaN is false, so return value also checks for this.
+				return (lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0) ? 1.0 : 0.0;
+			}
+
 			// SCANcolorUtil.ConvertToGrayscale weights.
 			float3 grayscale(float3 c)
 			{
@@ -1033,7 +990,7 @@ Shader "Hidden/SCANsat/VisualComposite"
 				if (_PixelSpace > 0.5 && _Projection > 2.5)
 				{
 					// Orthographic: the plane point (in units of 1.5 radians) straight to its direction
-					wrapRaw(rawLon, rawLat);
+					normalizeRaw(rawLon, rawLat);
 					float x = rawLon * DEG2RAD / 1.5;
 					float y = rawLat * DEG2RAD / 1.5;
 					float rho2 = x * x + y * y;
@@ -1066,7 +1023,7 @@ Shader "Hidden/SCANsat/VisualComposite"
 					// direction is the right one as it stands; only the coverage cell needs them normalised.
 					d = float3(row.r * column.r, row.g, row.r * column.g);
 					xTie = column.a;
-					wrapRaw(lon, lat);
+					normalizeRaw(lon, lat);
 					float4 columnBiome = tex2Dlod(_HeightColumns, float4(i.uv.x, 0.75, 0.0, 0.0));
 					float4 rowBiome = tex2Dlod(_HeightRows, float4(i.uv.y, 0.75, 0.0, 0.0));
 					biomeAtTables = float2(rowBiome.g > 0.5 ? fmod(columnBiome.r + _BiomeMapSize.x * 0.5, _BiomeMapSize.x) : columnBiome.r, rowBiome.r);

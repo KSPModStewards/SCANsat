@@ -1408,8 +1408,6 @@ namespace SCANsat.SCAN_Map
 			compositeMaterial.SetFloat("_LonOffset", (float)lon_offset);
 			compositeMaterial.SetFloat("_LatOffset", (float)lat_offset);
 			compositeMaterial.SetFloat("_Projection", (float)(int)projection);
-			compositeMaterial.SetFloat("_CenteredLon", (float)centeredLong);
-			compositeMaterial.SetFloat("_CenteredLat", (float)centeredLat);
 			setOrthoBasis(compositeMaterial);   // the shader's high-precision pixel-space ortho unproject reads these
 			compositeMaterial.SetFloat("_ColorMode", colorMap ? 1f : 0f);
 			compositeMaterial.SetFloat("_HasNormal", normalTex != null || mirageShaded ? 1f : 0f);
@@ -2951,12 +2949,11 @@ namespace SCANsat.SCAN_Map
 			heightMaterial.SetFloat("_LonOffset", (float)lon_offset);
 			heightMaterial.SetFloat("_LatOffset", (float)lat_offset);
 			heightMaterial.SetFloat("_Projection", (float)(int)projection);
-			heightMaterial.SetFloat("_CenteredLon", (float)centeredLong);
-			heightMaterial.SetFloat("_CenteredLat", (float)centeredLat);
 			heightMaterial.SetFloat("_PixelSpace", profile.GeographicCache ? 0f : 1f);
 			// The tables and the ortho basis follow the view: every pan step rebuilds them, as the readback's own
 			// bind does once per pass.
 			setHeightCoordinates();
+			setOrthoBasis(heightMaterial);
 			Graphics.Blit(null, heightTex, heightMaterial, 1);
 
 			return true;
@@ -3003,10 +3000,9 @@ namespace SCANsat.SCAN_Map
 				heightMaterial.SetFloat("_LonOffset", (float)lon_offset);
 				heightMaterial.SetFloat("_LatOffset", (float)lat_offset);
 				heightMaterial.SetFloat("_Projection", (float)(int)projection);
-				heightMaterial.SetFloat("_CenteredLon", (float)centeredLong);
-				heightMaterial.SetFloat("_CenteredLat", (float)centeredLat);
 				heightMaterial.SetFloat("_PixelSpace", profile.GeographicCache ? 0f : 1f);
 				setHeightCoordinates();
+				setOrthoBasis(heightMaterial);
 				Graphics.Blit(null, heightTex, heightMaterial, 1);
 
 				if (!SystemInfo.supportsAsyncGPUReadback)
@@ -3078,8 +3074,6 @@ namespace SCANsat.SCAN_Map
 
 			heightMaterial.SetTexture("_HeightColumns", coordinateTable(ref heightColumns, columns));
 			heightMaterial.SetTexture("_HeightRows", coordinateTable(ref heightRows, rows));
-
-			setOrthoBasis(heightMaterial);
 		}
 
 		// An orthographic window's centre and the east and north there, which turn its plane points into
@@ -3092,6 +3086,7 @@ namespace SCANsat.SCAN_Map
 		private void setOrthoBasis(Material mat)
 		{
 			double lon0 = Mathf.Deg2Rad * centeredLong, lat0 = Mathf.Deg2Rad * centeredLat;
+			mat.SetFloat("_CenteredLon", (float)centeredLong);
 			mat.SetVector("_OrthoCentre", new Vector4((float)(Math.Cos(lat0) * Math.Cos(lon0)), (float)Math.Sin(lat0), (float)(Math.Cos(lat0) * Math.Sin(lon0)), 0f));
 			mat.SetVector("_OrthoEast", new Vector4((float)-Math.Sin(lon0), 0f, (float)Math.Cos(lon0), 0f));
 			mat.SetVector("_OrthoNorth", new Vector4((float)(-Math.Sin(lat0) * Math.Cos(lon0)), (float)Math.Cos(lat0), (float)(-Math.Sin(lat0) * Math.Sin(lon0)), 0f));
