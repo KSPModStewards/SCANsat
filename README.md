@@ -23,6 +23,7 @@
 * [0. People, Facts, and FAQs][0]
   * [a. FAQs][0a]
   * [b. Video Overview][0b]
+  * [c. AI Disclaimer][0c]
 * [1. Installation and Interoperability][1]
   * [a. Installation][1a]
   * [b. GameData Layout][1b]
@@ -71,18 +72,16 @@
 
 **WARNING**:
 
-This add-on is a **work**-in-**progress**.
+SCANsat is a **work**-in-**progress**, and we aim to release updates as features / bug fixes become available. As such, while this add-on is widely used and it **usually** works just fine, there are occasional bugs / fixes to add.
 
-This means you should expect that it **may not work**, and you should be unsurprised if it **does not progress**.
-
-Disclaimer aside, this add-on is widely used and it **usually** works just fine.
+If you encounter any problems, please make an [issue](https://github.com/KSPModStewards/SCANsat/issues/new?q=is%3Aissue+state%3Aopen&page=2) and include as much info as you can so we can fix things as they come up!
 
 ### [:top:][top] 0. People, Facts, and FAQs
 ------------------------------------------
 
 #### Maintainers 
 The current maintainer is:
-  + [DMagic][DMagic] \<<david.grandy@gmail.com>\>
+  + [Azrail09][Azrail09] \<<azrail09code@gmail.com>\>
 
 Maintainers are the people who you should complain to if there is something wrong.
 
@@ -91,21 +90,22 @@ Complaints in various forms are prioritized as follows:
   1. [Pull Requests][SCANsat:pulls] are given the **highest** priority possible. ~ 24 hour response
   2. [Issues][SCANsat:issues] are given *higher* priority than other complaints. ~ 2 day response
   3. [E-Mails][SCANsat:email] will be answered as soon as possible (it's a forwarded list) ~ 3 day response
-  4. [Forum Posts][SCANsat:rel-thread] are given a medium priority. ~ 1 week response
-  5. [Forum Private Messages](http://forum.kerbalspaceprogram.com/private.php) are given a low priority. We might forget!
-  6. [Reddit Posts and PMs][KSP:reddit] are the lowest priority. We often lurk and don't login!
+  4. [Discord Messages][SCANsat:dev-channel] will be as we check Discord
 
 If you submit a well-reasoned pull request, you may even trigger a new release!
 
 #### Authors
 The current authors include:
-  + [technogeeky][technogeeky] \<<technogeeky@gmail.com>\>
-  + [DMagic][DMagic] \<<david.grandy@gmail.com>\>
+  + [Azrail09][Azrail09] \<<azrail09code@gmail.com>\>
+  + [Miskoltrans][Miskoltrans]
+  + [tvralph][tvralph]
 
 Past authors include:
+  + [DMagic][DMagic] \<<david.grandy@gmail.com>\>
   + [damny][damny] \<<missing-in-action@nowhere-to-be-found.com>\>
+  + [technogeeky][technogeeky] \<<technogeeky@gmail.com>\>
 
-As of August 2014, the vast majority of code is damny's and DMagic's; and technogeeky and is slowly helping out here and there.
+DMagic and Danny were the two original authors of this mod, with technogeeky helping out here and there since 2014. DMagic took a step back from active modding around 2025, and Azrail09 was added as a repo maintainer in 2026. From here, Azrail09, Miskoltrans and tvralph contributes most of the
 
 #### Contributors
 
@@ -153,6 +153,19 @@ For licensing information, please see the [included LICENSE.txt][SCANsat:rel-lic
    * Watch this quick video on the features and functions of SCANsat
 > [![][tinypirate-video-screen]][tinypirate-video]
 
+### [:top:][top] 0c. AI Disclaimer
+
+The usage of AI in mods is always a bit of a touchy subject, and I want to be explicit with how SCANsat utilizes AI generated code / content.
+
+Firstly, a LOT of the mod was written before AI came about, with DMagic and damny crafting a really cool system for visualizing planets through orbital scans. This human baseline will always be in the DNA of SCANsat, and I don't want to lose that charm of the original.
+
+On the other hand though, AI has been used in recent updates to help overhaul the internal data loading side of things. SCANsat used to be ... not super performant... around larger planet packs (RSS was notorious for this, and why SCANsat was a blacklisted mod for RP-1 for several years). Claude 5.5 was used to help migrate the old CPU based tasks over to the GPU, and Qwen 4 was used for local assistance in refactoring / simplifying the pipeline of data into the GPU shader code.
+
+I (Azrail09) personally don't like supporting data centres but acknowledge that the technology does still have its uses, so any AI usage from me will be Qwen 4 running locally on my machine (whole 7 tokens a second - yay). Completely arbitrary standard, but that kinda goes for everyone, and I want to be very transparent about what we use.
+
+This still takes a lot of human oversight though. I like easy to read code, so a lot of time still goes in to fixing code changes and adjusting the overall system architecture to make things work more smoothly. The new internal map pipelines (also made possible by the GOAT steamroller and KSPTextureLoader / BurstPQS) are what allows us to not annihilate your RAM and give smooth pan / zoom controls on the Zoom map.
+
+Overall, we try to use the tech as responsibly as we can, review every change that it makes, and only use AI to help with backend pipeline stuff to make the mod run better. We don't use generated artwork or stuff like that; this mod exists so you can fully appreciate the effort and beauty of the planets you visit. Happy Scanning everyone!
 
 
 ### [:top:][top] 1. Installation and Interoperability 
@@ -177,9 +190,9 @@ To get around this, support has been added for memory mapping external textures 
 SCANSAT_BODY_TEXTURES
 {
     name = Mercury  // Use name of body in Kopernicus
-    heightMap = GameData/Sol-Textures/PluginData/01_Mercury/Kopernicus/Mercury_Height.dds
-    normalMap = GameData/Sol-Textures/PluginData/01_Mercury/Kopernicus/Mercury_Normal.dds
-    colorMap  = GameData/Sol-Textures/PluginData/01_Mercury/Kopernicus/Mercury_Color.dds
+    heightMap = Sol-Textures/PluginData/01_Mercury/Kopernicus/Mercury_Height.dds
+    normalMap = Sol-Textures/PluginData/01_Mercury/Kopernicus/Mercury_Normal.dds
+    colorMap  = Sol-Textures/PluginData/01_Mercury/Kopernicus/Mercury_Color.dds
 }
 ```
 
@@ -728,7 +741,9 @@ sneaky then they can of course be sneaky.
 
 
 
-
+[Azrail09]: https://discordapp.com/users/Azrail09
+[Miskoltrans]: https://discordapp.com/users/thunderzone.rs
+[tvralph]: https://discordapp.com/users/AdmiralRadish
 [technogeeky]: http://forum.kerbalspaceprogram.com/members/110153
 [DMagic]: http://forum.kerbalspaceprogram.com/members/59127
 [damny]: http://forum.kerbalspaceprogram.com/members/80692
@@ -841,6 +856,7 @@ sneaky then they can of course be sneaky.
 [0]: #top-0-people-facts-and-faqs
 [0a]: #top-0a-faqs
 [0b]: #top-0b-video-overview
+[0c]: #top-0c-ai-disclaimer
 [1]: #top-1-installation-and-interoperability
 [1a]: #top-1a-installation
 [1b]: #top-1b-gamedata-layout
@@ -930,6 +946,7 @@ sneaky then they can of course be sneaky.
 
 [SCANsat:rel-thread]: http://forum.kerbalspaceprogram.com/threads/80369
 [SCANsat:dev-thread]: http://forum.kerbalspaceprogram.com/threads/96859
+[SCANsat:dev-channel]: https://discord.com/channels/1155248133262024745/1509336750563000481
 
 [SCANsat:dev-source]: https://github.com/S-C-A-N/SCANsat/tree/dev
 [SCANsat:rel-source]: https://github.com/S-C-A-N/SCANsat

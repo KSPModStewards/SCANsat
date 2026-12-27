@@ -965,6 +965,17 @@ namespace SCANsat.SCAN_Map
 		private int rangeRow = -1;           // autoRange pre-pass cursor: -1 not started, >= mapheight done
 		private int rangeCol;                // ... and its column within rangeRow
 		private int rowCol;                  // prepRow's column within row mapstep
+		// TEMP heightmap diagnostics - strip with the rest of these once the underfill is verified in game.
+		private bool diagStaleCleared;
+		private bool diagPreviewShown;
+		// A window map's caches were dropped under the current view (clearWindowCaches: pan step, zoom level,
+		// re-centre): _ElevationTex still holds the previous window's samples. See clearElevationTexForView.
+		private bool elevationTexStale;
+		// buildSlice returned false with the auto-range pre-pass unfinished (getPartialMap may preview over it).
+		private bool rangePrePassPending;
+		// This composite is a full-frame underfill preview while the pre-pass runs: reveal forced to 1 and
+		// passComplete left alone, so the pump stays open for the rows that follow. See getPartialMap.
+		private bool heightPreviewComposite;
 		// Time a building map always gets each frame, however much of the shared budget the builders before it
 		// spent: every map makes progress, none waits for the others to finish, and none makes a long frame.
 		// A whole row was the floor, tens of milliseconds where PQS is slow.
@@ -1102,6 +1113,10 @@ namespace SCANsat.SCAN_Map
 				return;
 			}
 
+			// A gesture over a dropped window cache: zero the stale samples first so this composite stands in from
+			// _HeightMap at the new offsets instead of reading the previous window's data glued to the screen.
+			consumeElevationStale();
+
 			composite();
 
 			// Tiles of the new view still landing: hold the pass open so getPartialMap keeps re-compositing
@@ -1143,6 +1158,8 @@ namespace SCANsat.SCAN_Map
 			passBuildFrames = 0;
 			passBuildStart = -1f;
 			passBuildMs = 0f;
+			diagStaleCleared = false;   // TEMP heightmap diagnostics
+			diagPreviewShown = false;
 			passSlowestBuildMs = passSlowestCompositeMs = 0;
 			resourceConfigKey = 0;       // new pass: take the resource key again (the field may have changed under us)
 			coverageFlagsDirty = true;   // new pass: refresh the GPU coverage stencil once from live coverage
@@ -1477,6 +1494,13 @@ namespace SCANsat.SCAN_Map
 			if (profile.Sweep && mapheight > 0)
 			{
 				reveal = Mathf.Min(timedSweepFraction(), Mathf.Clamp01(mapstep / (float)mapheight));
+				
+				// A pre-pass preview frame shows the whole window at once: no row is staged yet, and a sweep that discarded
+				// them all would leave the previous pass on screen through the rebuild - the freeze this exists to remove.
+				if (heightPreviewComposite)
+				{
+					reveal = 1f;
+				}
 			}
 
 			compositeMaterial.SetColor("_RedlineColor", palette.Red);
@@ -1487,7 +1511,8 @@ namespace SCANsat.SCAN_Map
 
 			// That Blit was the fully revealed one (no redline). Mirage tiles still streaming in hold the pass
 			// open, so the pump composites again as they land.
-			if (reveal >= 1f && !mirageLoading)
+			// A preview frame must not complete the pass: the pump stays open for the pre-pass and the rows that follow.
+			if (reveal >= 1f && !mirageLoading && !heightPreviewComposite)
 			{
 				passComplete = true;
 			}
@@ -2121,6 +2146,48 @@ namespace SCANsat.SCAN_Map
 
 		private static readonly float[] zeroBlock = new float[4096];
 
+		// A window map's caches were dropped under the current view (clearWindowCaches): _ElevationTex still holds the
+		// previous window's samples, and read by pixel uv they are glued to the screen - the elevation layer does not move
+		// with the pointer until rows re-stage. Zero it once - 0 is the cache's "unsampled" sentinel, a true 0 m being
+		// stored as -0.001 - so elevAt stands in from _HeightMap at each pixel's geographic point instead: the window tracks
+		// the gesture, and the settle pass sweeps accurate altitudes back over it row by row. Only called when a Height map
+		// can underfill (consumeElevationStale): without one there is nothing to stand in with, and the old behaviour stands.
+		// Geographic maps never get here - their caches survive a re-centre and their textures are whole-globe data that stays valid.
+		private void clearElevationTexForView()
+		{
+			ensureDataTex(ref elevationTex);   // missing or resized: allocated already zeroed ("unsampled")
+
+			global::Unity.Collections.NativeArray<float> raw = elevationTex.GetRawTextureData<float>();
+
+			for (int i = 0; i < raw.Length; i += zeroBlock.Length)
+			{
+				global::Unity.Collections.NativeArray<float>.Copy(zeroBlock, 0, raw, i, Math.Min(zeroBlock.Length, raw.Length - i));
+			}
+
+			elevationTex.Apply(false);
+
+			if (!diagStaleCleared)
+			{
+				diagStaleCleared = true;
+				SCANUtil.SCANlog("[TEMP heightmap] [{0}] {1}: window caches dropped under the view - _ElevationTex zeroed, _HeightMap stands in until rows re-stage", body != null ? body.bodyName : "?", mType);
+			}
+		}
+
+		// Consume the elevationTexStale flag clearWindowCaches raised: zero _ElevationTex once so elevAt stands in from
+		// _HeightMap until rows re-stage. Called from getPartialMap BEFORE buildSlice stages (clearing after staging would
+		// wipe the fresh rows of this frame) and from refreshView before its composite. Without a Height map to stand in with
+		// there is nothing to show, so the flag waits - the old behaviour (stale samples until rows re-stage) stands.
+		private void consumeElevationStale()
+		{
+			if (!elevationTexStale || mapwidth <= 0 || memoryMappedHeight() == null)   // unsized: nothing to clear, the flag waits for a real view
+			{
+				return;
+			}
+
+			elevationTexStale = false;
+			clearElevationTexForView();
+		}
+
 		/// <summary>
 		/// One data texture's rows on their way to the GPU. Texture2D.Apply re-uploads the whole texture - 4 MB
 		/// for a 1440x720 RFloat map - and a build applied its data textures every frame: the big map's Biome
@@ -2492,6 +2559,8 @@ namespace SCANsat.SCAN_Map
 			}
 			clearBiomeRowCache();
 			dataTexKey.Invalidate();
+			// The GPU texture holds the dropped window's samples; a composite before rows re-stage would read them as if they were accurate at these offsets (elevAt takes any non-zero for one). Flagged so setModeUniforms can zero it once and let _HeightMap stand in - see clearElevationTexForView.
+			elevationTexStale = true;
 		}
 
 		// One row of the auto-range pre-pass: every 4th pixel of row rangeRow, sampled at its unprojected
@@ -3253,6 +3322,7 @@ namespace SCANsat.SCAN_Map
 				passBuildStart = Time.realtimeSinceStartup;
 			}
 			passBuildFrames++;
+			rangePrePassPending = false;   // only the auto-range hold below raises it (getPartialMap previews over that, not over a gpuHeights pump wait)
 
 			// A Mirage body's heights come off the GPU and into the caches over a few frames; nothing to show until they are in
 			if (gpuHeights != GpuHeights.Off && gpuHeights != GpuHeights.Done && !pumpGpuHeights(start, budget))
@@ -3290,6 +3360,7 @@ namespace SCANsat.SCAN_Map
 				if (rangeRow < mapheight)
 				{
 					reportBuildBudgetUsed(System.Diagnostics.Stopwatch.GetTimestamp() - start);
+					rangePrePassPending = true;   // getPartialMap composites a full-frame _HeightMap preview over this instead of holding the last pass on screen
 					return false;
 				}
 			}
@@ -3365,6 +3436,10 @@ namespace SCANsat.SCAN_Map
 				return;
 			}
 
+			// Before any staging: a window-cache drop since the last composite must zero _ElevationTex first, or this
+			// frame's fresh rows would be wiped by the clear (see consumeElevationStale).
+			consumeElevationStale();
+
 			if (!willRenderGPU(mType))
 			{
 				// Nothing renders this map: the composite shader is missing or unsupported on this graphics
@@ -3386,10 +3461,24 @@ namespace SCANsat.SCAN_Map
 			long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
 			bool built = mapstep >= mapheight || buildSlice();
 			passSlowestBuildMs = Math.Max(passSlowestBuildMs, (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
-			if (!built)
-			{
-				return;   // the auto-range pre-pass is still running: nothing to show yet, the target keeps the previous pass
-			}
+				// The auto-range pre-pass is still sampling PQS for the window's fitted palette range (Altimetry).
+				// When a memory-mapped Height map can underfill, composite anyway - one full-frame preview at the
+				// current view (_HeightMap wherever cells are unsampled; clearElevationTexForView zeroed the stale ones)
+				// instead of holding the last pass on screen through the rebuild: pan and zoom keep tracking the pointer
+				// while the pre-pass runs, and applyAutoTerrainRange plus row staging sweep accurate altitudes back over it.
+				// Without a Height map there is nothing to show mid-pass (the pre-pass's own contract), so the old hold stands.
+				// A false from the gpuHeights pump never raises rangePrePassPending: those frames have their own live-height path.
+				heightPreviewComposite = !built && rangePrePassPending && memoryMappedHeight() != null;
+				if (!built && heightPreviewComposite && !diagPreviewShown)
+				{
+					diagPreviewShown = true;
+					SCANUtil.SCANlog("[TEMP heightmap] [{0}] {1}: auto-range pre-pass sampling - compositing full-frame _HeightMap underfill previews instead of holding the last pass on screen", body.bodyName, mType);
+				}
+
+				if (!built && !heightPreviewComposite)
+				{
+					return;   // nothing to show yet, the target keeps the previous pass
+				}
 
 			if (!profile.Sweep && mapstep < mapheight)
 			{
