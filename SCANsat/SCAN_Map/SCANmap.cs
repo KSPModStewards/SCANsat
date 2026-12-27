@@ -34,7 +34,7 @@ namespace SCANsat.SCAN_Map
 				useCustomRange = true;   // the pre-pass fills the values in before the first row is revealed
 			}
 			pqs = SCANUtil.isValidPQSTerrain(body);
-			biomeMap = biomeTexture(body);
+			biomeMap = SCANtextures.BiomeTextureFor(body);
 			data = SCANUtil.getData(body);
 			if (data == null)
 			{
@@ -932,7 +932,6 @@ namespace SCANsat.SCAN_Map
 			private Material heightMaterial;
 			private RenderTexture heightTex;
 			private Texture2D heightColumns, heightRows;   // setHeightCoordinates
-			private bool gpuBiomes;   // the height pass looks the Biome map's biomes up too (biomeTexture)
 			private UnityEngine.Rendering.AsyncGPUReadbackRequest heightRead;
 			// The harness turns it off to hold the GPU's heights against the CPU's
 			internal static bool GpuHeightsAllowed = true;
@@ -1006,7 +1005,7 @@ namespace SCANsat.SCAN_Map
 
 			SCANcontroller.controller.loadPQS(body, mSource);
 			pqs = SCANUtil.isValidPQSTerrain(body);
-			biomeMap = biomeTexture(body);
+			biomeMap = SCANtextures.BiomeTextureFor(body);
 
 			// The height and biome-index caches are per body: terrain and biomes do not change at
 			// runtime, and new coverage is picked up per pixel by the "unsampled" checks. So they
@@ -1227,7 +1226,6 @@ namespace SCANsat.SCAN_Map
 					if (wantsGpuHeights())
 					{
 						gpuHeights = GpuHeights.Binding;
-						gpuBiomes = mType == mapType.Biome && biomeMap != null;
 					}
 				}
 			}
@@ -3091,67 +3089,6 @@ namespace SCANsat.SCAN_Map
 			mat.SetVector("_OrthoEast", new Vector4((float)-Math.Sin(lon0), 0f, (float)Math.Cos(lon0), 0f));
 			mat.SetVector("_OrthoNorth", new Vector4((float)(-Math.Sin(lat0) * Math.Cos(lon0)), (float)Math.Cos(lat0), (float)(-Math.Sin(lat0) * Math.Sin(lon0)), 0f));
 			mat.SetVector("_OrthoMeridian", new Vector4((float)Math.Cos(lon0), 0f, (float)Math.Sin(lon0), 0f));
-		}
-
-		private static readonly Dictionary<CelestialBody, Texture2D> biomeTextures = new Dictionary<CelestialBody, Texture2D>();
-		private static readonly System.Reflection.FieldInfo mapData = typeof(MapSO).GetField("_data", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-		private static readonly System.Reflection.FieldInfo mapWidth = typeof(MapSO).GetField("_width", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-		private static readonly System.Reflection.FieldInfo mapHeight = typeof(MapSO).GetField("_height", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-		private static readonly System.Reflection.FieldInfo mapRowWidth = typeof(MapSO).GetField("_rowWidth", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-		private static readonly System.Reflection.FieldInfo mapBpp = typeof(MapSO).GetField("_bpp", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-
-		private static Texture2D biomeTexture(CelestialBody body)
-		{
-			if (biomeTextures.TryGetValue(body, out Texture2D tex))
-			{
-				return tex;
-			}
-
-			tex = null;
-			try
-			{
-				CBAttributeMapSO map = body.BiomeMap;
-				if (map != null && map.GetType().FullName == "Kopernicus.Components.KopernicusCBAttributeMapSO" && map.Attributes.Length <= 256
-					&& mapData != null && SystemInfo.SupportsTextureFormat(TextureFormat.R8))
-				{
-					byte[] data = mapData.GetValue(map) as byte[];
-					int w = (int)mapWidth.GetValue(map), h = (int)mapHeight.GetValue(map);
-					if (data != null && (int)mapBpp.GetValue(map) == 1 && (int)mapRowWidth.GetValue(map) == w && data.Length >= w * h
-						&& w <= SystemInfo.maxTextureSize && h <= SystemInfo.maxTextureSize)
-					{
-						tex = new Texture2D(w, h, TextureFormat.R8, false, true)
-						{
-							name = "SCANsat biome map " + body.name,
-							filterMode = FilterMode.Point,
-							wrapMode = TextureWrapMode.Clamp,
-						};
-						global::Unity.Collections.NativeArray<byte> raw = tex.GetRawTextureData<byte>();
-						global::Unity.Collections.NativeArray<byte>.Copy(data, raw, w * h);
-						tex.Apply(false, true);
-						SCANUtil.SCANlog("[{0}] biome map on the GPU: {1}x{2}, {3} biomes", body.bodyName, w, h, map.Attributes.Length);
-					}
-				}
-			}
-			catch (Exception e)
-			{
-				KSPCommunityLib.Logging.Log.Exception(e);
-				if (tex != null) { UnityEngine.Object.Destroy(tex); }
-				tex = null;
-			}
-
-			biomeTextures[body] = tex;
-			return tex;
-		}
-
-		/// <summary>Free the biome maps the height pass uploaded (SCANcontroller, with the scene).</summary>
-		internal static void ReleaseBiomeTextures()
-		{
-			foreach (Texture2D tex in biomeTextures.Values)
-			{
-				if (tex != null) { UnityEngine.Object.Destroy(tex); }
-			}
-
-			biomeTextures.Clear();
 		}
 
 		// A table texture: its texels in rows of the map's width (or height)

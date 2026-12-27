@@ -1,4 +1,4 @@
-#region license
+﻿#region license
 /* 
  * [Scientific Committee on Advanced Navigation]
  * 			S.C.A.N. Satellite
@@ -1412,7 +1412,7 @@ namespace SCANsat
 			}
 
 			SCANmirageAtlas.ReleaseAll();
-			SCANmap.ReleaseBiomeTextures();
+			SCANtextures.ReleaseBiomeTextures();
 			SCANmirage.ReleaseAll();
 		}
 
