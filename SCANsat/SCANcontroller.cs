@@ -295,7 +295,7 @@ namespace SCANsat
 
 			mapTextureHandler.TryGetValue(b, out SCANtextures t);
 
-			if (t != null && t.HasConfig && t.EnsureLoaded(targetWidth))
+			if (t != null && t.HasConfig && t.EnsureVisualLoaded(targetWidth))
 			{
 				colorTex = t.ColorTexture;
 				normalTex = t.NormalTexture;
@@ -448,7 +448,7 @@ namespace SCANsat
 
 			if (SCANtextures.MarkColorFailed(b))
 			{
-				Log.Error($"[{b.bodyName}] Visual: SCANSAT_BODY_TEXTURES colorMap \"{t.colorMapPath}\" could not be loaded; falling back to this body's ScaledSpace textures");
+				Log.Error($"[{b.bodyName}] Visual: SCANSAT_BODY_TEXTURES colorMap could not be loaded; falling back to this body's ScaledSpace textures");
 			}
 
 			SCANkopernicus.LoadOnDemand(b);
@@ -1959,6 +1959,15 @@ namespace SCANsat
 			{
 				mapTextureHandler.Add(b, new SCANtextures(b));
 			}
+		}
+
+		public SCANtextures GetSCANtextures(CelestialBody b)
+		{
+			if (mapTextureHandler.ContainsKey(b))
+			{
+				return mapTextureHandler[b];
+			}
+			return null;
 		}
 
 		internal void UnloadVisualMapTexture(CelestialBody b, mapSource s)

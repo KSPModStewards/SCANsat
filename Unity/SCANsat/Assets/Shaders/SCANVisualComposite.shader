@@ -31,6 +31,7 @@ Shader "Hidden/SCANsat/VisualComposite"
 		_GasGiant ("Scaled Color Is A Cloud Pattern", Float) = 0
 		_CoverageFlags ("Coverage Flags", 2D) = "black" {}
 		_ElevationTex ("Elevation", 2D) = "black" {}
+		_HeightMap ("Memory-Mapped Height Map (underfill)", 2D) = "black" {}
 		_ResourceTex ("Resource Abundance", 2D) = "black" {}
 		_PaletteLUT ("Palette LUT", 2D) = "white" {}
 		// Cosmetic sweep reveal. Defaults render the whole map (SweepY >= 1) so a fresh
@@ -65,7 +66,7 @@ Shader "Hidden/SCANsat/VisualComposite"
 		Cull Off ZWrite Off ZTest Always
 
 		// Uniforms and helpers of both passes. A pass compiles only what it uses, so the height pass's few
-		// samplers do not count against the map pass's limit (16 on D3D11 and Metal, all taken).
+		// samplers do not count against the map pass's limit (16 on D3D11 and Metal - taken in full: the two palette ramps share one Nx2 LUT so _HeightMap has a slot).
 		CGINCLUDE
 			#include "UnityCG.cginc"
 
@@ -73,10 +74,9 @@ Shader "Hidden/SCANsat/VisualComposite"
 			sampler2D _ScaledNormal;
 			sampler2D _GasRamp;         // 1-D (2xN) colour gradient a gas giant's cloud pattern is looked up in
 			sampler2D _CoverageFlags;   // 360x180, point-sampled. R=low byte, G=high byte of SCANdata.coverage Int16
-			sampler2D _ElevationTex;    // mapW x mapH, R = raw elevation (metres); from big_heightmap. Addressed per _PixelSpace
+			sampler2D _ElevationTex;    // mapW x mapH, R = raw elevation (metres); from big_heightmap. Addressed per _PixelSpace; elevAt() underfills its unsampled cells from _HeightMap
 			sampler2D _ResourceTex;     // resW x resH, R = abundance fraction [0,1]; from resourceCache. Addressed per _PixelSpace
-			sampler2D _PaletteLUT;      // 1-D (Nx1) elevation colour ramp baked from heightToColor (colour)
-			sampler2D _PaletteGreyLUT;  // 1-D grey ramp for LoRes-only altimetry (nowColor=false)
+			sampler2D _PaletteLUT;      // 1024x2 ramps baked from heightToColor: row 0 (v = 0.25) the colour one, row 1 (v = 0.75) grey for LoRes-only altimetry - one slot for both
 			sampler2D _BiomeLUT;        // 1-D (biomeCount x1) stock biome mapColors, indexed by biome fraction
 
 			// Projection / map framing (mirror SCANmap fields)
@@ -129,6 +129,7 @@ Shader "Hidden/SCANsat/VisualComposite"
 			// PQSMod's span: offset + scale * h metres
 			float _MirageHeightScale;
 			float _MirageHeightOffset;
+
 			// Where the height pass's pixels are, from SCANmap in double: each column's and row's raw coordinate
 			// (r cos, g sin, b degrees; a column's a: 1 where |cos| beats |sin|, for the face tie), and an
 			// orthographic window's centre, east and north. The GPU's own trig is tenths of a texel out. A table's
@@ -144,7 +145,9 @@ Shader "Hidden/SCANsat/VisualComposite"
 			float4 _OrthoNorth;
 			float4 _OrthoMeridian;   // the equator under the centre: (cos lon, 0, sin lon)
 
-			// Altimetry / Slope
+			// Altimetry / Slope / Biome underlay
+			sampler2D _HeightMap;    // the body's memory-mapped Height DDS (SCANSAT_BODY_TEXTURES heightMap), equirect in the KSP planet-pack layout heightCoords reads; R = terrain fraction 0..1 over [_TerrainMin, _TerrainRange]. Every read gates on _HeightMapSize.w
+			float4 _HeightMapSize;   // x = width, y = height, z = unused, w = 1 when a Height map is bound, else 0
 			float _TerrainMin;      // LUT domain min (metres)
 			float _TerrainRange;    // LUT domain range (metres)
 			float _SlopeCutoff;
@@ -153,9 +156,8 @@ Shader "Hidden/SCANsat/VisualComposite"
 			float4 _SlopeLoColorTwo;
 			float4 _SlopeHiColorTwo;
 
-			// Biome
-			// Kopernicus's biome map, its byte data copied verbatim into an R8 texture: each texel holds that
-			// cell's raw biome index, so .r = index/255 - NOT a fraction of the count. The layout is what
+			// Kopernicus's Biome Map.
+			// Stored as an R8 texture with each texel storing the raw biome index (.r = index/255 - NOT a fraction).
 			// CBAttributeMapSO.GetAtt reads (column 0 at 90 E, longitude decreasing westward; row 0 south pole):
 			// see biomeCoords / biomeAt for the lookup and SCANmap.biomeTexture for the copy.
 			sampler2D _BiomeMap;
@@ -614,6 +616,57 @@ Shader "Hidden/SCANsat/VisualComposite"
 				return float2(x * _BiomeMapSize.x, y * _BiomeMapSize.y);
 			}
 
+			// A lon/lat in degrees to Height-map texels, as _HeightMap reads it: the KSP planet-pack layout -
+			// column 0 at 90 E with longitude decreasing westward (the turn from 90 E), row 0 at the south pole -
+			// the same convention biomeCoords uses for _BiomeMap and that the pack's colour maps follow. Verify in-
+			// game against a known feature if a mode comes out mirrored (see the NOTE above geoUVOf).
+			float2 heightCoords(float lon, float lat)
+			{
+				float turn = (lon - 90.0) / 360.0;
+				turn -= floor(turn);
+				float x = 1.0 - turn;
+				x = abs(x - floor(x));
+				float y = lat / 180.0 + 0.5;
+				y = y >= 1.0 ? 0.99999994 : max(y, 0.0);
+				return float2(x * _HeightMapSize.x, y * _HeightMapSize.y);
+			}
+
+			// The elevation a pixel draws in metres: _ElevationTex's CPU-sampled accurate altitude where its cell
+			// has been sampled, else - while rows are still filling under the build budget - the body's memory-
+			// mapped Height map at this uv's geographic point, rescaled through the palette's terrain range. The
+			// cache is RFloat and unsampled cells are exactly 0 (a true 0 m is stored as -0.001), so 0 selects the
+			// underfill; with no Height map bound (_HeightMapSize.w = 0) this is exactly the old read, 0 where
+			// unsampled. The Height DDS files SCANsat's patches ship are normalised 0..1 over that same span
+			// (Parallax's min/maxTerrainAltitude), so the underfill shades with the right colours - it just misses
+			// PQS noise and any deformation applied on top, which is fine for settling a pan or zoom against.
+			float elevAt(float2 dUV)
+			{
+				float e = tex2D(_ElevationTex, dUV).r;
+
+				if (_HeightMapSize.w > 0.5 && e == 0.0)
+				{
+					float lon, lat;
+
+					if (_PixelSpace > 0.5)
+					{
+						// The data texture is the map's own window: its uv is the screen uv. Off a projection's disc
+						// unproject keeps the normalised raw angles, which heightCoords wraps or clamps.
+						unproject(rawLonAt(dUV.x), rawLatAt(dUV.y), lon, lat);
+					}
+					else
+					{
+						// Geographic cache: dUV is geoUVOf's equirect uv of the whole globe, inverted.
+						lon = dUV.x * 360.0 - 180.0;
+						lat = dUV.y * 180.0 - 90.0;
+					}
+
+					float v = tex2Dlod(_HeightMap, float4(heightCoords(lon, lat) / _HeightMapSize.xy, 0.0, 0.0)).r;
+					e = _TerrainMin + v * _TerrainRange;
+				}
+
+				return e;
+			}
+
 			// The GetAtt-interpolated biome fraction at a SCREEN pixel p: unproject to lon/lat, then the rule above.
 			// A neighbour is always the neighbouring SCREEN pixel put through this same rule - never a step in
 			// _BiomeMap's own uv space, which is mirrored and wrapped against the screen - so a biome border stays one
@@ -728,7 +781,8 @@ Shader "Hidden/SCANsat/VisualComposite"
 						// with no re-sample and no settle. The metres are the same PQS span rescale pass 1 applies to
 						// this function; xTie -1 locates as mirageUV does for colour, and a tile still landing stands in
 						// at the whole-body level. Every other source - and Slope, and Biome's underlay - reads
-						// _ElevationTex as before.
+						// _ElevationTex through elevAt, which stands in from the body's memory-mapped Height map
+						// wherever a cell is not sampled yet.
 						float elev;
 						if (_HeightMirage > 0.5)
 						{
@@ -739,11 +793,11 @@ Shader "Hidden/SCANsat/VisualComposite"
 						}
 						else
 						{
-							elev = tex2D(_ElevationTex, dUV).r;
+							elev = elevAt(dUV);   // the Height-map underfill stands in until this cell is sampled (see elevAt)
 						}
 						float t = _TerrainRange > 0.0 ? saturate((elev - _TerrainMin) / _TerrainRange) : 0.5;
 						// HiRes -> colour ramp; LoRes-only -> grey ramp (matches CPU nowColor).
-						col = covHas(cov, 1.0) ? tex2D(_PaletteLUT, float2(t, 0.5)) : tex2D(_PaletteGreyLUT, float2(t, 0.5));
+						col = covHas(cov, 1.0) ? tex2Dlod(_PaletteLUT, float4(t, 0.25, 0.0, 0.0)) : tex2Dlod(_PaletteLUT, float4(t, 0.75, 0.0, 0.0));   // one Nx2 LUT: row 0 colour ramp, row 1 grey (LoRes-only)
 						col.a = 1.0;
 					}
 				}
@@ -768,7 +822,7 @@ Shader "Hidden/SCANsat/VisualComposite"
 						// difference, so a coverage edge is not a cliff down to 0 m. The widened step wraps at
 						// the dateline on a geographic texture (frac) and clamps at a window's edge (the
 						// texture's wrap mode); it is capped at half the texture, so the last texel beside a
-						// pole, where 1/cos(lat) explodes, reads its north-south slope only.
+						// pole, where 1/cos(lat) explodes, reads its north-south slope only. With a Height map bound (elevAt), an unsampled cell stands in from it instead of dropping out - the gradient then shades from the approximate terrain until the accurate rows land.
 						float2 tx = float2(1.0 / _MapWidth, 1.0 / _MapHeight);
 						float meridians = (_PixelSpace < 0.5 || _Projection < 0.5) ? 1.0 : 0.0;
 						float su = meridians > 0.5 ? min(tx.x / max(cos(lat * DEG2RAD), 0.000001), 0.5) : tx.x;
@@ -779,11 +833,11 @@ Shader "Hidden/SCANsat/VisualComposite"
 							uE = frac(uE);
 							uW = frac(uW);
 						}
-						float e  = tex2D(_ElevationTex, dUV).r;
-						float eE = tex2D(_ElevationTex, float2(uE, dUV.y)).r;
-						float eW = tex2D(_ElevationTex, float2(uW, dUV.y)).r;
-						float eN = tex2D(_ElevationTex, dUV + float2(0, tx.y)).r;
-						float eS = tex2D(_ElevationTex, dUV - float2(0, tx.y)).r;
+						float e  = elevAt(dUV);
+						float eE = elevAt(float2(uE, dUV.y));
+						float eW = elevAt(float2(uW, dUV.y));
+						float eN = elevAt(dUV + float2(0, tx.y));
+						float eS = elevAt(dUV - float2(0, tx.y));
 						float hasE = abs(eE) > 0.0 ? 1.0 : 0.0;
 						float hasW = abs(eW) > 0.0 ? 1.0 : 0.0;
 						float hasN = abs(eN) > 0.0 ? 1.0 : 0.0;
@@ -855,12 +909,21 @@ Shader "Hidden/SCANsat/VisualComposite"
 							// the fraction; any other scaling of .r lands between entries and colours biomes with a
 							// neighbour's.
 							float4 g = tex2D(_BiomeLUT, float2(bIdx + 0.5 / zCount, 0.5));
-							// The underlay is palette.Grey (0.5) unless the body has terrain and this pixel's
-							// altimetry is scanned - what the CPU renderer did. An unsampled cell is 0 in the
-							// cache, so shading it anyway drags the biome colour toward black. Coverage test as
-							// in the Altimetry branch (SCANtype.Altimetry = LoRes | HiRes, "either").
+							// The underlay: with a memory-mapped Height map bound (SCANmap.bindHeightMap, whenever
+							// this source's settings ask for an underlay) it comes from that alone - no altimetry-coverage
+							// gate and no _ElevationTex read - so the biome map pans and zooms smoothly with no scan
+							// overwrite, prepRow sampling no PQS for this mode at all. The Height DDS is normalised 0..1
+							// over the terrain range, which is exactly what eg holds. Without one it is as before: grey
+							// (palette.Grey, 0.5) unless the body has terrain and this pixel's altimetry is scanned - what
+							// the CPU renderer did. An unsampled cell is 0 in the cache, so shading it anyway drags the
+							// biome colour toward black; coverage test as in the Altimetry branch (LoRes | HiRes).
 							float eg = 0.5;
-							if (_HasElevation > 0.5 && (covHas(cov, 0.0) || covHas(cov, 1.0)))
+							if (_HeightMapSize.w > 0.5)
+							{
+								float v = tex2Dlod(_HeightMap, float4(heightCoords(lon, lat) / _HeightMapSize.xy, 0.0, 0.0)).r;
+								eg = saturate(v);
+							}
+							else if (_HasElevation > 0.5 && (covHas(cov, 0.0) || covHas(cov, 1.0)))
 							{
 								float belev = tex2D(_ElevationTex, dUV).r;
 								eg = _TerrainRange > 0.0 ? saturate((belev - _TerrainMin) / _TerrainRange) : 0.5;

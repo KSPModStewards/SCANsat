@@ -700,7 +700,6 @@ namespace SCANsat.SCAN_Map
 			biomeUpload.Release();
 			if (resourceTex != null) { UnityEngine.Object.Destroy(resourceTex); resourceTex = null; }
 			if (paletteLUT != null) { UnityEngine.Object.Destroy(paletteLUT); paletteLUT = null; }
-			if (paletteGreyLUT != null) { UnityEngine.Object.Destroy(paletteGreyLUT); paletteGreyLUT = null; }
 			if (biomeLUT != null) { UnityEngine.Object.Destroy(biomeLUT); biomeLUT = null; }
 
 			// The GPU data cache just went away with those textures, so its bookkeeping must go too.
@@ -904,8 +903,7 @@ namespace SCANsat.SCAN_Map
 			private Texture2D elevationTex;
 			private Texture2D biomeIndexTex;
 			private Texture2D resourceTex;
-			private Texture2D paletteLUT;
-			private Texture2D paletteGreyLUT;   // LoRes-only altimetry grey ramp
+			private Texture2D paletteLUT;   // 1024x2: row 0 (v = 0.25) the colour ramp, row 1 (v = 0.75) the grey one for LoRes-only altimetry - one sampler slot for both
 			private Texture2D biomeLUT;         // biome mapColors
 			private int biomeLUTCount;          // how many entries it holds; also added to the shader _BiomeMapSize
 			private CacheKey biomeLUTKey;       // the body and biome count it was baked for
@@ -1819,14 +1817,50 @@ namespace SCANsat.SCAN_Map
 			return rt;
 		}
 
+		// Set Map Texture + Map Texture Size Properties
+		private void applyMapToMaterial(Material mat, string parameter, Texture tex, int z)
+		{
+			mat.SetTexture(parameter, tex);
+			int w = tex != null ? tex.width : 1, h = tex != null ? tex.height : 1;
+			mat.SetVector(parameter + "Size", new Vector4(w, h, z, tex != null ? 1f : 0f));
+		}
+
+		// The body's memory-mapped Height map - SCANSAT_BODY_TEXTURES' heightMap, loaded at the mip that covers
+		// this map (EnsureHeightLoaded only ever grows) - bound as _HeightMap with its size vector, w = 1 when one
+		// is bound and every shader read gating on it. False clears the binding instead: Biome underfills from the
+		// Height map alone only when its source's settings ask for an underlay (see setModeUniforms). The shader
+		// decodes it through the palette's own terrain range (_TerrainMin / _TerrainRange): the Height DDS files
+		// SCANsat's patches ship are normalised 0..1 over exactly that span (Parallax's min/maxTerrainAltitude for
+		// the body), so the underfill shades with the right colours - it just misses PQS noise and any deformation
+		// applied on top, which is what makes it good enough to settle a pan or zoom against while the accurate
+		// elevation rows fill in.
+		private void bindHeightMap(Material mat, bool underfill)
+		{
+			applyMapToMaterial(mat, "_HeightMap", underfill ? memoryMappedHeight() : null, 0);
+		}
+
+		// The Height map itself, or null when this body declares no usable height file (no handler, no cfg node,
+		// or the slot rejected its mapping). Cheap once loaded: loadMip early-outs while the level it holds still
+		// covers visualTargetWidth.
+		private Texture memoryMappedHeight()
+		{
+			SCANtextures t = SCANcontroller.controller != null ? SCANcontroller.controller.GetSCANtextures(body) : null;
+
+			if (t == null || !t.HasConfig)
+			{
+				return null;
+			}
+
+			t.EnsureHeightLoaded(visualTargetWidth());
+			return t.HeightTexture;
+		}
+
 		private void applyBiomeToMaterial(Material mat)
 		{
 			// Get biomes from Kopernicus's biome map texture
-			mat.SetTexture("_BiomeMap", biomeMap);
 			buildBiomeLUT();
 			mat.SetTexture("_BiomeLUT", biomeLUT);
-			int bw = biomeMap != null ? biomeMap.width : 1, bh = biomeMap != null ? biomeMap.height : 1;
-			mat.SetVector("_BiomeMapSize", new Vector4(bw, bh, biomeMap != null ? biomeLUTCount : 1, biomeMap != null ? 1f : 0f));
+			applyMapToMaterial(mat, "_BiomeMap", biomeMap, biomeMap != null ? biomeLUTCount : 1);
 
 			// Per-source toggles: the owning window's own settings block (see SCANmapProfile.BiomeToggles).
 			profile.BiomeToggles(out bool border, out float biomeTransparency);
@@ -1841,6 +1875,7 @@ namespace SCANsat.SCAN_Map
 			if (mType == mapType.Altimetry || mType == mapType.Slope)
 			{
 				compositeMaterial.SetTexture("_ElevationTex", elevationTex);   // uploaded incrementally per row in getPartialMap
+				bindHeightMap(compositeMaterial, true);   // the memory-mapped Height map stands in wherever a cell is not sampled yet (shader elevAt)
 
 				float tMin, tRange;
 				if (useCustomRange) { tMin = customMin; tRange = customRange; }
@@ -1853,7 +1888,6 @@ namespace SCANsat.SCAN_Map
 				{
 					buildPaletteLUT(tMin, tRange);
 					compositeMaterial.SetTexture("_PaletteLUT", paletteLUT);
-					compositeMaterial.SetTexture("_PaletteGreyLUT", paletteGreyLUT);
 				}
 				else
 				{
@@ -1869,11 +1903,15 @@ namespace SCANsat.SCAN_Map
 				applyBiomeToMaterial(compositeMaterial);
 
 				// Elevation underlay: biome blends its colour with grey elevation by BiomeTransparency.
-				// _HasElevation 0 (no PQS, or a source that samples no elevation at all) leaves the underlay
-				// grey in the shader, which is what the CPU renderer did; the shader greys pixels with no
-				// altimetry coverage too. The range is the window-fitted one wherever the map fits its own
-				// (zoom map, RPM - their Altimetry already uses it), the body's terrain config otherwise.
+				// With a memory-mapped Height map bound (bindHeightMap below, and only when the source's settings
+				// ask for an underlay) the shader underfills from that alone - no PQS sampling and no altimetry-
+				// coverage gate - so panning and zooming never wait on rows or scans; prepRow skips this mode's
+				// elevation entirely to match. Without one it is as before: _ElevationTex where sampled, grey
+				// elsewhere (_HasElevation 0 - no PQS, or a source that samples no elevation at all - what the CPU
+				// renderer did). The range is the window-fitted one wherever the map fits its own (zoom map, RPM -
+				// their Altimetry already uses it), the body's terrain config otherwise.
 				compositeMaterial.SetTexture("_ElevationTex", elevationTex);
+				bindHeightMap(compositeMaterial, profile.BiomeUnderlay);   // Biome underfills from the Height map alone when its settings ask for an underlay (shader biome branch)
 				compositeMaterial.SetFloat("_HasElevation", (pqs && profile.BiomeUnderlay) ? 1f : 0f);
 				float bMin, bRange;
 				if (useCustomRange) { bMin = customMin; bRange = customRange; }
@@ -2318,16 +2356,15 @@ namespace SCANsat.SCAN_Map
 			{
 				return;
 			}
-			if (paletteLUT == null)
-			{
-				paletteLUT = new Texture2D(1024, 1, TextureFormat.RGBA32, false);
-				paletteLUT.wrapMode = TextureWrapMode.Clamp;
-			}
-			if (paletteGreyLUT == null)
-			{
-				paletteGreyLUT = new Texture2D(1024, 1, TextureFormat.RGBA32, false);
-				paletteGreyLUT.wrapMode = TextureWrapMode.Clamp;
-			}
+				if (paletteLUT == null)
+				{
+					// One Nx2 texture for both ramps - the map pass's sampler slots are all taken (16 on D3D11 and Metal),
+					// so _HeightMap could not get one of its own without giving a slot back: row 0 the colour ramp, row 1
+					// the grey one. The shader picks a row per pixel with an explicit lod-0 sample at the row's centre
+					// (v = 0.25 / 0.75), which keeps the horizontal interpolation tex2D gave it.
+					paletteLUT = new Texture2D(1024, 2, TextureFormat.RGBA32, false);
+					paletteLUT.wrapMode = TextureWrapMode.Clamp;
+				}
 			Color[] lut = new Color[1024];
 			Color[] grey = new Color[1024];
 			for (int x = 0; x < 1024; x++)
@@ -2340,10 +2377,12 @@ namespace SCANsat.SCAN_Map
 					? (Color)palette.heightToColor(val, false, tc, customMin, customMax, customRange, true)
 					: (Color)palette.heightToColor(val, false, tc);
 			}
-			paletteLUT.SetPixels(lut);
+			// SetPixels addresses rows bottom-up: row 0 (v = 0.25, the colour ramp) first, then row 1 (v = 0.75).
+			Color[] both = new Color[2048];
+			Array.Copy(lut, 0, both, 0, 1024);
+			Array.Copy(grey, 0, both, 1024, 1024);
+			paletteLUT.SetPixels(both);
 			paletteLUT.Apply(false);
-			paletteGreyLUT.SetPixels(grey);
-			paletteGreyLUT.Apply(false);
 			paletteLUTKey.Stamp(key);
 		}
 
@@ -2771,8 +2810,12 @@ namespace SCANsat.SCAN_Map
 			bool wantBiome = mType == mapType.Biome && biomeMap != null && biomeRowCached != null && row < biomeRowCached.Length && !biomeRowCached[row];
 			// The planet overlay's elevation comes only from the body's prebuilt height grid (the terrain
 			// overlay never samples PQS on its own account).
+			// Biome with a memory-mapped Height map underfills from it alone (the shader's biome branch reads
+			// _HeightMap, never the elevation cache), so there is nothing to sample here: no PQS pass for this
+			// mode at all, and a pan or zoom never stalls on rows that have not been sampled yet.
 			bool wantElev = mType != mapType.Visual && (mType != mapType.Biome || profile.BiomeUnderlay)
-				&& (!profile.PlanetUV || heightGridPass) && pqs && big_heightmap != null;
+				&& (!profile.PlanetUV || heightGridPass) && pqs && big_heightmap != null
+				&& !(mType == mapType.Biome && memoryMappedHeight() != null);
 
 			if (!wantBiome && !wantElev)
 			{
@@ -2893,7 +2936,10 @@ namespace SCANsat.SCAN_Map
 			loading = false;
 
 			if (!GpuHeightsAllowed || profile.GeographicCache
-				|| (mType != mapType.Slope && mType != mapType.Biome))
+				|| (mType != mapType.Slope && mType != mapType.Biome)
+				// Biome with a memory-mapped Height map underfills from it alone - the live GPU heights would be
+				// work no pixel reads (prepRow samples no elevation for this mode either).
+				|| (mType == mapType.Biome && profile.BiomeUnderlay && memoryMappedHeight() != null))
 			{
 				return false;
 			}
@@ -3219,7 +3265,8 @@ namespace SCANsat.SCAN_Map
 			// the window into the cache and fit the palette range to what is there - what the windows'
 			// calcTerrainLimits did synchronously before each reset, now under the budget. Rows start only
 			// once the range is final, so the first revealed row already has the right colours.
-			if (profile.AutoRange && pqs && rangeRow < mapheight && (mType == mapType.Altimetry || mType == mapType.Biome))
+			if (profile.AutoRange && pqs && rangeRow < mapheight && (mType == mapType.Altimetry || mType == mapType.Biome)
+			&& !(mType == mapType.Biome && memoryMappedHeight() != null))   // Biome's Height-map underfill decodes through the terrain config's range: no PQS pre-pass to wait on before the first row shows
 			{
 				while (rangeRow < mapheight)
 				{

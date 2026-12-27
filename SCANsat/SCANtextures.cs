@@ -65,17 +65,13 @@ namespace SCANsat
 		 * Resolved absolute paths from a SCANSAT_BODY_TEXTURES node; null when not declared.
 		 */
 		public static string gameData = Directory.GetParent(KSPUtil.ApplicationRootPath).FullName.Replace("\\", "/") + "/GameData/";
-		public string colorMapPath = null;
-		public string heightMapPath = null;
-		public string normalMapPath = null;
-		public string emissiveMapPath = null;
-
-		/* Storage arrays for this body's textures, indexed by TextureType. */
+		public static string[] mapPaths = new string[(int)TextureType.Total];
+		/* Storage arrays for this body's textures, indexed by TextureType. Instantiated by filepath. */
 
 		// The memory maps themselves. A CPUTextureHandle owns its mapping (and the CPUTexture2D that
 		// points into it) until disposed exactly once - GetTexture does not acquire a second reference -
 		// so the handles are kept here for as long as their textures are read from, and released in Release().
-		private CPUTextureHandle[] cpuHandles = new CPUTextureHandle[(int)TextureType.Total];
+		private CPUTextureHandle[] textureHandles = new CPUTextureHandle[(int)TextureType.Total];
 
 		// The whole file, mapped: metadata (Width/Height/MipCount/Format) plus every pixel byte of the
 		// mip chain as one NativeArray. This is what mip selection and the per-level GPU upload read from.
@@ -108,7 +104,19 @@ namespace SCANsat
 
 		public bool HasConfig
 		{
-			get { return colorMapPath != null || normalMapPath != null || heightMapPath != null || emissiveMapPath != null; }
+			get
+			{
+				bool result = false;
+				for (int i = 0; i < (int)TextureType.Total; i++)
+				{
+					if (mapPaths[i] != null)
+					{
+						result = true;
+						break;
+					}
+				}
+				return result;
+			}
 		}
 
 		public Texture ColorTexture
@@ -322,9 +330,8 @@ namespace SCANsat
 				foreach (ConfigNode node in GameDatabase.Instance.GetConfigNodes("SCANSAT_BODY_TEXTURES"))
 				{
 					string name = node.GetValue("name");
-					string colorMap = node.GetValue("colorMap");
 
-					if (!string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(colorMap) && File.Exists((gameData + colorMap).Replace("\\", "/")))
+					if (!string.IsNullOrEmpty(name))
 					{
 						configuredBodies.Add(name);
 					}
@@ -365,54 +372,32 @@ namespace SCANsat
 			{
 				if (node.GetValue("name") == b.name)
 				{
-					colorMapPath = resolve(node.GetValue("colorMap"));
-					heightMapPath = resolve(node.GetValue("heightMap"));
-					normalMapPath = resolve(node.GetValue("normalMap"));
-					emissiveMapPath = resolve(node.GetValue("emissiveMap"));
+					MapTextures(node);
 					break;
 				}
 			}
-
-			MapTextures();
 		}
 
 		/* Resolve texture paths */
-		private static string resolve(string cfgPath)
+		private bool resolve(TextureType textype, string cfgPath)
 		{
 			if (string.IsNullOrEmpty(cfgPath))
-			{
-				return null;
-			}
-
-			cfgPath = cfgPath.Replace("\\", "/");
-			string path = gameData + cfgPath;
-			if (File.Exists(path))
-			{
-				return path;
-			}
-			if (missingPaths.Add(path))
-			{
-				SCANUtil.SCANlog($"[WARNING] SCANSAT_BODY_TEXTURES path \"GameData/{cfgPath}\" does not exist.");
-			}
-			return null;
-		}
-
-		/* Map Textures
-		 *
-		 * Memory-map every declared file once, up front: LoadCPUTexture maps the whole file read-only and
-		 * parses just enough of its header to describe the mip chain. Nothing is uploaded or decompressed
-		 * here - that happens per level, on demand, in loadMip.
-		 */
-
-		private bool MapCPUTexture(TextureType type, string path)
-		{
-			int slot = (int)type;
-
-			if (path == null)
 			{
 				return false;
 			}
 
+			cfgPath = cfgPath.Replace("\\", "/");
+			string path = gameData + cfgPath;
+			if (!File.Exists(path))
+			{
+				if (missingPaths.Add(path))
+				{
+					SCANUtil.SCANlog($"[WARNING] SCANSAT_BODY_TEXTURES path \"GameData/{cfgPath}\" does not exist.");
+				}
+				return false;
+			}
+
+			mapPaths[(int)textype] = path;
 			CPUTextureHandle handle = TextureLoader.LoadCPUTexture(path);
 
 			try
@@ -424,43 +409,43 @@ namespace SCANsat
 					throw new Exception($"implausible header: {memtex.Width}x{memtex.Height}, {memtex.MipCount} mip(s), format {memtex.Format}");
 				}
 
-				cpuHandles[slot] = handle;   // from here on the mapping is ours to dispose, exactly once, in Release()
-				memoryMappedTextures[slot] = memtex;
+				textureHandles[(int)textype] = handle;   // from here on the mapping is ours to dispose, exactly once, in Release()
+				memoryMappedTextures[(int)textype] = memtex;
 
-				SCANUtil.SCANlog($"[{body.name}] {type} map memory-mapped: {path} - {memtex.Width}x{memtex.Height}, "
+				SCANUtil.SCANlog($"[{body.name}] {textype} map memory-mapped: {path} - {memtex.Width}x{memtex.Height}, "
 					+ $"{memtex.MipCount} mip(s), {memtex.Format}, {ChainBytes(memtex) / 1048576f:F1} MiB of pixels");
 				return true;
 			}
 			catch (Exception e)
 			{
 				handle.Dispose();
-				failSlot(slot, path, "could not be memory-mapped: " + e.Message);
+				failSlot((int)textype, "could not be memory-mapped: " + e.Message);
 				Log.Exception(e);
 				return false;
 			}
 		}
 
-		private void MapTextures()
+		private void MapTextures(ConfigNode node)
 		{
 			string addedMaps = "";
-			if (MapCPUTexture(TextureType.Color, colorMapPath)) { addedMaps += "Color, "; }
-			if (MapCPUTexture(TextureType.Height, heightMapPath)) { addedMaps += "Height, "; }
-			if (MapCPUTexture(TextureType.Normal, normalMapPath)) { addedMaps += "Normal, "; }
-			if (MapCPUTexture(TextureType.Emissive, emissiveMapPath)) { addedMaps += "Emissive, "; }
+			if (resolve(TextureType.Color, node.GetValue("colorMap"))) { addedMaps += "Color, "; }
+			if (resolve(TextureType.Height, node.GetValue("heightMap"))) { addedMaps += "Height, "; }
+			if (resolve(TextureType.Normal, node.GetValue("normalMap"))) { addedMaps += "Normal, "; }
+			if (resolve(TextureType.Emissive, node.GetValue("emissiveMap"))) { addedMaps += "Emissive, "; }
 
 			SCANUtil.SCANlog($"[{body.name}] Memory Mapped textures: {(addedMaps.Length > 0 ? addedMaps.TrimEnd(',', ' ') : "none")}");
 		}
 
 		/// <summary>Records a rejected slot once and says why; the colour map additionally tells the static
 		/// state, so OnDemand stops trusting the cfg for this body (see UseConfigFor) even after this handler goes.</summary>
-		private void failSlot(int slot, string path, string message)
+		private void failSlot(int slot, string message)
 		{
 			if (!failedSlots.Add(slot))
 			{
 				return;
 			}
 
-			Log.Error($"[{body.name}] {path}: {message}");
+			Log.Error($"[{body.name}] {mapPaths[slot]}: {message}");
 
 			if ((TextureType)slot == TextureType.Color)
 			{
@@ -474,20 +459,36 @@ namespace SCANsat
 		/// Blocks on the upload - one level's bytes are memcpy'd from the mapping into GPU memory, at most
 		/// TextureBudget worth (mip 3 of a 16K DXT5 map is 2 MiB; its base mip would be 128 MiB).
 		/// </summary>
-		public bool EnsureLoaded(int targetWidth)
+		public bool EnsureAllLoaded(int targetWidth)
 		{
 			for (int i = 0; i < (int)TextureType.Total; i++)
 			{
-				resetIfDeviceLost(ref scaledTextures[i], ref scaledTextureMipLevels[i]);
+				resetIfDeviceLost((TextureType)i);
+				loadMip((TextureType)i, targetWidth);
 			}
-
-			loadMip(TextureType.Color, colorMapPath, targetWidth);
-			loadMip(TextureType.Normal, normalMapPath, targetWidth);
 
 			return scaledTextures[(int)TextureType.Color] != null;
 		}
 
-		private void loadMip(TextureType type, string path, int targetWidth)
+		public bool EnsureVisualLoaded(int targetWidth)
+		{
+			resetIfDeviceLost(TextureType.Color);
+			loadMip(TextureType.Color, targetWidth);
+			resetIfDeviceLost(TextureType.Normal);
+			loadMip(TextureType.Normal, targetWidth);
+			resetIfDeviceLost(TextureType.Emissive);
+			loadMip(TextureType.Emissive, targetWidth);
+
+			return scaledTextures[(int)TextureType.Color] != null;
+		}
+
+		public void EnsureHeightLoaded(int targetWidth)
+		{
+			resetIfDeviceLost(TextureType.Height);
+			loadMip(TextureType.Height, targetWidth);
+		}
+
+		private void loadMip(TextureType type, int targetWidth)
 		{
 			int slot = (int)type;
 			CPUTexture2D memtex = memoryMappedTextures[slot];
@@ -535,7 +536,7 @@ namespace SCANsat
 
 			if (offset + length > chain.Length || length > int.MaxValue)
 			{
-				failSlot(slot, path, $"mip {mip} ({MipWidth(memtex, mip)}x{MipHeight(memtex, mip)} {memtex.Format}) needs bytes "
+				failSlot(slot, $"mip {mip} ({MipWidth(memtex, mip)}x{MipHeight(memtex, mip)} {memtex.Format}) needs bytes "
 					+ $"{offset} to {offset + length}, but only {chain.Length} are mapped past the header - "
 					+ "the file does not hold the mip chain its header claims");
 				return;
@@ -594,19 +595,21 @@ namespace SCANsat
 			}
 			catch (Exception e)
 			{
-				failSlot(slot, path, $"mip {mip} failed to upload");
+				failSlot(slot, $"mip {mip} failed to upload");
 				Log.Exception(e);
 			}
 		}
 
 		/// <summary>A RenderTexture downscale loses its contents on a graphics device reset; rebuild it then.</summary>
-		private static void resetIfDeviceLost(ref Texture tex, ref int loadedMip)
+		private void resetIfDeviceLost(TextureType type)
 		{
+			int i = (int)type;
+			Texture tex = scaledTextures[i];
 			if (tex is RenderTexture rt && !rt.IsCreated())
 			{
 				destroyTexture(rt);
-				tex = null;
-				loadedMip = -1;
+				scaledTextures[i] = null;
+				scaledTextureMipLevels[i] = -1;
 			}
 		}
 
@@ -631,10 +634,10 @@ namespace SCANsat
 
 				// Disposing the handle releases the memory map - and with it the CPUTexture2D that pointed
 				// into it. Any GPU texture already copied out of a mapping is independent of it and stays valid.
-				if (cpuHandles[i] != null)
+				if (textureHandles[i] != null)
 				{
-					cpuHandles[i].Dispose();
-					cpuHandles[i] = null;
+					textureHandles[i].Dispose();
+					textureHandles[i] = null;
 				}
 
 				memoryMappedTextures[i] = null;
