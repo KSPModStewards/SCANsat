@@ -363,14 +363,23 @@ namespace SCANsat.SCAN_Map
 					bodyLayers[body] = layers;
 				}
 
-				// A display bind takes the deepest level the tiles allow; the readback keeps its exact-level guard.
-			if (displayOnly && layers != null)
-			{
-				level = Math.Min(level, layers.primary.maxLevel);
-			}
+				// Heights need their own layer: probe leaves it null for a body whose Height tiles are missing
+				// or unreadable (its Visual still binds), and the guards below read that layer's own depth -
+				// not the colour plane's, which can be deeper than the heights go.
+				Layer height = layers != null ? layers.planes[(int)TextureType.Height] : null;
+				if (height == null)
+				{
+					return false;
+				}
 
-			if (layers == null || level > layers.primary.maxLevel || 6 << level > SystemInfo.maxTextureSize
-					|| !plan(layers, level, window, !displayOnly, out int wholeLevel, out int detailLevel, out HashSet<int> detailTiles))
+				// A display bind takes the deepest level the tiles allow; the readback keeps its exact-level guard.
+				if (displayOnly)
+				{
+					level = Math.Min(level, height.maxLevel);
+				}
+
+				if (level > height.maxLevel || 6 << level > SystemInfo.maxTextureSize
+						|| !plan(layers, level, window, !displayOnly, out int wholeLevel, out int detailLevel, out HashSet<int> detailTiles))
 				{
 					return false;
 				}
@@ -613,7 +622,9 @@ namespace SCANsat.SCAN_Map
 		}
 
 		// What the body's readers say about its layers: depth, format, tile size. Null when it has no
-		// colour layer this device can sample.
+		// colour layer this device can sample. The Height plane is null for a body whose height tiles are
+		// missing or unreadable - Visual never reads them (BindHeights checks and falls back to the CPU),
+		// so such a body still draws its Visual map from the layers it has.
 		static Layers probe(CelestialBody body)
 		{
 			Layer color = probe(body, "Color", false);
@@ -628,17 +639,21 @@ namespace SCANsat.SCAN_Map
 				return null;
 			}
 
-			Layer height = probe(body, "Height", true);
-			if (height == null)
+			Layer height = null;
+			try
 			{
-				return null;
+				height = probe(body, "Height", true);
+			}
+			catch (Exception e)
+			{
+				Log.Exception(e);
 			}
 
-			if ((TextureFormat)height.format != TextureFormat.R16 || !SystemInfo.SupportsTextureFormat(TextureFormat.R16)
-				|| (SystemInfo.copyTextureSupport & UnityEngine.Rendering.CopyTextureSupport.Basic) == 0)
+			if (height != null && ((TextureFormat)height.format != TextureFormat.R16 || !SystemInfo.SupportsTextureFormat(TextureFormat.R16)
+				|| (SystemInfo.copyTextureSupport & UnityEngine.Rendering.CopyTextureSupport.Basic) == 0))
 			{
 				Log.Error($"[{body.name}] Mirage heightmap tiles are {(TextureFormat)height.format}, which this graphics device cannot sample or copy. Altimetry uses the body's other sources from the CPU.");
-				return null;
+				height = null;   // and not its Visual either: only BindHeights reads them
 			}
 
             Layers layers = new Layers();
@@ -905,7 +920,7 @@ namespace SCANsat.SCAN_Map
 			}
 
 			Log.Message($"[{body.name}] Mirage: {(window ? "window" : "whole body")} at level {level}, {slots} slots of {slotSize} px, "
-				+ $"{string.Join(", ", Array.ConvertAll(planes, p => p.layer.name))} ({atlasSize} px atlases, {bytes / 1048576.0:F1} MB)");
+				+ $"{string.Join(", ", Array.ConvertAll(Array.FindAll(planes, p => p != null), p => p.layer.name))} ({atlasSize} px atlases, {bytes / 1048576.0:F1} MB)");
 
 			if (window)
 			{
@@ -1029,6 +1044,7 @@ namespace SCANsat.SCAN_Map
 			Job job = new Job { tile = tile, face = face, level = tileLevel, tx = tx, ty = ty, slot = slot, requests = new object[planes.Length], reads = new object[planes.Length] };
 			for (int i = 0; i < planes.Length; i++)
 			{
+				if (planes[i] == null) { continue; }   // a layer the body has none of: no read for it, and upload skips its slot too
 				job.requests[i] = SCANmirage.PrepareTile(planes[i].source, face, tileLevel, tx, ty);
 			}
 
@@ -1092,6 +1108,7 @@ namespace SCANsat.SCAN_Map
 
 				for (int i = 0; i < planes.Length; i++)
 				{
+					if (job.requests[i] == null) { continue; }   // request skipped this plane: no layer, no read
 					try
 					{
 						job.reads[i] = SCANmirage.ReadTile(job.requests[i]);
@@ -1168,7 +1185,7 @@ namespace SCANsat.SCAN_Map
 			{
 				foreach (Plane p in planes)
 				{
-					if (p.missing > 0)
+					if (p != null && p.missing > 0)
 					{
 						Log.Error($"[{body.name}] Mirage {p.layer.name}: {p.missing} tiles at level {level} could not be read; "
 							+ (p == planes[0] ? "a coarser level stands in for them" : "they are drawn unshaded"));
@@ -1192,13 +1209,11 @@ namespace SCANsat.SCAN_Map
 
 			try
 			{
-				int idx = 0;
 				for (int i = 0; i < (int)TextureType.Total; i++)
 				{
 					Plane p = planes[i];
-					if (p == null) {continue;}
-					byte[] data = SCANmirage.TileBytes(job.reads[idx], out int tileFormat);
-					idx ++;  // Ensure job reads are sequential and not tied to TextureType
+					if (p == null) {continue;}   // a layer the body has none of: request left no read for it either
+					byte[] data = SCANmirage.TileBytes(job.reads[i], out int tileFormat);
 					NativeArray<byte> raw = p.staging.GetRawTextureData<byte>();
 					if (data == null || tileFormat != p.layer.format || data.Length != raw.Length)
 					{
@@ -1266,14 +1281,18 @@ namespace SCANsat.SCAN_Map
 			return flatNormal;
 		}
 
+		// An atlas holds a plane per layer the body has; the layers it has none of stay null through request,
+		// read, upload and dispose alike, so both helpers tolerate their absence.
 		static void disposeSource(Plane p)
 		{
+			if (p == null) { return; }
 			p.source?.Dispose();
 			p.source = null;
 		}
 
 		static void destroyTextures(Plane p)
 		{
+			if (p == null) { return; }
 			if (p.texture != null) { UnityEngine.Object.Destroy(p.texture); p.texture = null; }
 			if (p.staging != null) { UnityEngine.Object.Destroy(p.staging); p.staging = null; }
 		}

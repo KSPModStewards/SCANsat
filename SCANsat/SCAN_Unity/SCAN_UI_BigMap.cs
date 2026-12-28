@@ -189,6 +189,9 @@ namespace SCANsat.SCAN_Unity
 
 			uiElement.transform.SetParent(UIMasterController.Instance.dialogCanvas.transform, false);
 
+			// Hold a control lock while the cursor is over this window so game controls do not fall through it.
+			SCAN_InputLocks.AttachWindow(uiElement.gameObject);
+
 			_isVisible = true;
 
 			if (OrbitToggle && ShowOrbit)

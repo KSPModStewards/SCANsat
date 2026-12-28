@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Visual maps of gas giants whose Mirage archive has layers SCANsat cannot use for everything - Sol's Jupiter and Saturn, which have colour tiles but no night lights - drew from their ScaledSpace textures instead of their tiles: since the atlas keeps one plane per layer a body has, the absent Emissive plane crashed every bind, and so did a Height layer missing or not R16. Planes a body has none of are now skipped through request, read, upload and dispose alike; Visual no longer depends on the Height layer at all - only BindHeights reads it, checking that layer's own depth rather than the colour plane's - so Jupiter and Saturn draw their cloud bands from Mirage as intended, and Altimetry, Slope and Biome fall back to the CPU exactly as before when a body has no usable heights.
+
 * Pan / Zoom control in Zoom map with right click / scroll respectively. Still buggy, and requires updating to actually use altimetry fields and such.
 * Altimetry on Mirage bodies reads its heights live from the body's height tiles at composite time: pan and zoom re-colour at once instead of waiting for the settled pass's re-sample, with unlanded tiles standing in at the whole-body level.
 * Slope and Biome on Mirage bodies draw from the same live source: the height pass's per-pixel output - heights in red, the biome index fraction in blue - is rendered for every composite frame and bound as the data texture, so both modes track a pan or wheel zoom with no re-sample and no settle. The CPU caches still fill behind them for the palette range, the legend and every other source.

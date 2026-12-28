@@ -1148,6 +1148,8 @@ namespace SCANsat
 			{
 				checkHeightMapStatus();
 			}
+
+			pumpGroundTrackRendering();
 		}
 
 		private IEnumerator WaitForScienceUpdate()
@@ -1350,6 +1352,14 @@ namespace SCANsat
 			GameEvents.onPartCouple.Remove(dockingEventCheck);
 			GameEvents.Contract.onContractsLoaded.Remove(contractsCheck);
 			GameEvents.Contract.onParameterChange.Remove(onParamChange);
+
+			if (triangleHooked)
+			{
+				Camera.onPostRender -= drawGroundTracksInCameraPass;
+				triangleHooked = false;
+				triangleCam = null;
+				triangleSource = null;
+			}
 
 			if (appLauncher != null)
 			{
@@ -2011,9 +2021,41 @@ namespace SCANsat
 			}
 		}
 
-		private void OnGUI()
+		// Ground tracks used to be drawn from OnGUI, but Unity composites that pass after every camera and after all UGUI
+		// canvases - the SCANsat windows, KSP's own UI, even the pause menu - so triangles drawn there ended up overdrawn on
+		// top of everything. Drawing them instead from the map camera's onPostRender puts them into the world frame that those
+		// canvases composite over: behind all UI, while still tracking the planet in the 3D view. (MapView.MapCamera is
+		// PlanetariumCamera.fetch itself, so this is exactly the camera whose projection GLVertexMap already uses.)
+		private PlanetariumCamera triangleSource;   // the PlanetariumCamera whose pass currently draws tracks
+		private Camera triangleCam;                 // its Camera component (the handler's filter)
+		private bool triangleHooked;                // Camera.onPostRender is a static event: hook it once, unhook on destroy
+
+		private void pumpGroundTrackRendering()
 		{
+			if (!triangleHooked)
+			{
+				Camera.onPostRender += drawGroundTracksInCameraPass;
+				triangleHooked = true;
+			}
+
+			PlanetariumCamera source = null;
+
 			if (HighLogic.LoadedSceneIsFlight || HighLogic.LoadedScene == GameScenes.TRACKSTATION)
+			{
+				source = PlanetariumCamera.fetch;
+			}
+
+			if (!ReferenceEquals(source, triangleSource))
+			{
+				triangleSource = source;
+				triangleCam = source != null ? source.GetComponent<Camera>() : null;
+			}
+		}
+
+		private void drawGroundTracksInCameraPass(Camera cam)
+		{
+			// Only the subscribed map camera's pass draws tracks; ignore stray renders of any other camera.
+			if (ReferenceEquals(cam, triangleCam))
 			{
 				drawTarget();
 			}
