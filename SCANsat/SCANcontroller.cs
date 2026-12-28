@@ -1148,6 +1148,8 @@ namespace SCANsat
 			{
 				checkHeightMapStatus();
 			}
+
+			pumpGroundTrackRendering();
 		}
 
 		private IEnumerator WaitForScienceUpdate()
@@ -1350,6 +1352,14 @@ namespace SCANsat
 			GameEvents.onPartCouple.Remove(dockingEventCheck);
 			GameEvents.Contract.onContractsLoaded.Remove(contractsCheck);
 			GameEvents.Contract.onParameterChange.Remove(onParamChange);
+
+            if (triangleHooked)
+            {
+                Camera.onPostRender -= drawGroundTracksInCameraPass;
+                triangleHooked = false;
+                triangleCam = null;
+                triangleSource = null;
+            }
 
 			if (appLauncher != null)
 			{
@@ -2002,9 +2012,37 @@ namespace SCANsat
 			}
 		}
 
-		private void OnGUI()
-		{
+        // Draw ground tracks from in-game camera instead of OnGUI (correctly layers behind UI elements)
+        private PlanetariumCamera triangleSource;   // the PlanetariumCamera whose pass currently draws tracks
+        private Camera triangleCam;                 // its Camera component (the handler's filter)
+        private bool triangleHooked;                // Camera.onPostRender is a static event: hook it once, unhook on destroy
+
+        private void pumpGroundTrackRendering()
+        {
+            if (!triangleHooked)
+            {
+                Camera.onPostRender += drawGroundTracksInCameraPass;
+                triangleHooked = true;
+            }
+
+            PlanetariumCamera source = null;
+
 			if (HighLogic.LoadedSceneIsFlight || HighLogic.LoadedScene == GameScenes.TRACKSTATION)
+			{
+                source = PlanetariumCamera.fetch;
+            }
+
+            if (!ReferenceEquals(source, triangleSource))
+            {
+                triangleSource = source;
+                triangleCam = source != null ? source.GetComponent<Camera>() : null;
+            }
+        }
+
+        private void drawGroundTracksInCameraPass(Camera cam)
+        {
+            // Only the subscribed map camera's pass draws tracks; ignore stray renders of any other camera.
+            if (ReferenceEquals(cam, triangleCam))
 			{
 				drawTarget();
 			}
