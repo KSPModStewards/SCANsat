@@ -7,9 +7,9 @@
 > ![scan your planetoid like the big boys do][bigmap-scan-10000x]
 > ###### **Example SAR scan of Kerbin at 1000x and then 10,000x warp**
 
-[![][shield:support-ksptl]][ksptl:release]&nbsp;
+[![][shield:require-mm]][mm:release]&nbsp;
+[![][shield:require-ksptl]][ksptl:release]&nbsp;
 [![][shield:support-rpm]][RPM:release]&nbsp;
-[![][shield:support-mm]][mm:release]&nbsp;
 [![][shield:support-toolbar]][toolbar:release]&nbsp;
 [![][shield:support-karbonite]][karbonite:release]&nbsp;
 [![][shield:support-usi]][usi:release]&nbsp;
@@ -26,7 +26,7 @@
   * [c. AI Disclaimer][0c]
 * [1. Installation and Interoperability][1]
   * [a. Installation][1a]
-  * [b. GameData Layout][1b]
+  * [b. Dependencies][1b]
   * [c. Texture Configurations][1c]
   * [d. Other Add-Ons][1d]
 * [2. Types of Scans][2]
@@ -173,18 +173,24 @@ Overall, we try to use the tech as responsibly as we can, review every change th
 
 #### [:top:][top] 1a. Installation 
 
-  1. Download the latest [SCANsat package][SCANsat:rel-dist-github] from the releases section of this GitHub Repo
-  2. Extract the included package and put the SCANsat folder in your KSP installation's GameData folder.
+  It is recommended to use [CKAN][CKAN:org] to download / install this mod, as it will ensure you have all the dependencies installed. If you need to install this manually:
 
-#### [:top:][top] 1b. GameData Layout 
+  1. Download the latest versions of the dependency mods shown in [1b].
+  2. Download the latest version of [SCANsat][SCANsat:rel-dist-github] from the releases section of this GitHub Repo.
+  3. Extract the included packages from all of the above and put in your KSP installation's GameData folder.
 
-![][SCANsat:gamedata]
+#### [:top:][top] 1b. Dependencies 
+
+With recent updates to the mod, the following are now required as dependencies for SCANsat to properly work.
+
+  * [x] [![][shield:require-mm]][mm:release]
+  * [x] [![][shield:require-ksptl]][ksptl:release]
+
+[ModuleManager][mm:release] is a standard dependency for KSP Mods, while [KSPTextureLoader][ksptl:release] overhauls how planetary textures can be read in game. The combination of these allows for planetary data to be efficiently read into memory and displayed on-screen, mitigating past performance issues with scans.
 
 #### [:top:][top] 1c. Texture Configurations
 
-S.C.A.N. was originally designed to load all visual and normal textures into RAM directly from the game, as this doesn't require any additional configuration steps for planet packs to integrate directly with the mod. This, however, has led to performance issues with large scale textures and planet packs (notoriously Real Solar System scale packs like Sol).
-
-To get around this, support has been added for memory mapping external textures through KSPTextureLoader. This works by defining the relative path to the height, normal and color textures for each planet, and defining them in a config file as shown below (recommend making one for each body titled "BodyName_SCANsat.cfg"): 
+S.C.A.N. now supports config-based texture loading (a feature that helps planet packs to specify exactly what textures this mod displays). This works by defining a config file containing nodes for each body in the pack, specifying the relative path to the height, normal, color and emissive (light / glow) textures for each planet. An example of such a config is shown below: 
 
 ```
 SCANSAT_BODY_TEXTURES
@@ -196,7 +202,11 @@ SCANSAT_BODY_TEXTURES
 }
 ```
 
-With these paths defined, SCANsat loads a single mip level of each file straight to the GPU through KSPTextureLoader - the smallest level that still covers the open map - so RAM use does not grow with texture size, and Kopernicus OnDemand is never asked to load the body's full ScaledSpace textures just to draw a map. Bodies without a config fall back to their ScaledSpace textures. SCANsat ships configs for Real Solar System (`Patches/RSS_BodyTextures.cfg`); planet pack makers are encouraged to ship their own, as this directly specifies the textures SCANsat will display in game.
+Defining these paths allows SCANsat to pull map data directly from memory without needing to CPU sample planets in the game. This greatly reduces RAM usage and cuts out lag from trying to load maps (bye bye zoom map delay!).
+
+SCANsat ships configs for Real Solar System (`Patches/RSS_BodyTextures.cfg`) as an example; planet pack makers are encouraged to ship their own.
+
+Bodies without a config fall back to CPU sampled textures, so the mod should still work though with reduced performance.. 
 
 Bodies rendered by **Mirage** (ballisticfox's terrain and virtual-texture mod, used by Sol) need no config. SCANsat finds Mirage at runtime and reads their terrain through Mirage's own tile reader:
 
@@ -214,16 +224,15 @@ S.C.A.N. is proud to collaborate with other KSP mods and modding teams. Followin
 [**MechJeb**][mechjeb:release] | [![Support for MKS][usi:logo]][usi:release]
 [**Blizzy78's Toolbar**][toolbar:release] | [![Support for Karbonite][karbonite:logo]][karbonite:release]
 [**ModuleManager**][mm:release]  | [![Support for ALCOR][alcor:logo]][alcor:release]
-[**RasterPropMonitor**][rpm:release]  | 
-[**KSPTextureLoader**][ksptl:release]  | 
+[**RasterPropMonitor**][rpm:release]  |
 
  **MM**, **RPM**, **MechJeb**, **Toolbar** and **Mirage** are all **soft** dependencies. This means your experience with SCANsat will be enhanced if you are using these mods, but they are not necessary.
 
 **KSPTextureLoader** is a built dependency, however, as all planets that have external texture files are strongly recommended to use memory mapped textures, with RAM cached variants only being a fallback. This ensures that no errors occur with shader configs and that the exact texture desired ends up displayed in game.
 
 **SCANsat** is built against the following mods:
-  * [x] [![][shield:support-ksptl]][ksptl:release]
-  * [x] [![][shield:support-mm]][mm:release]
+  * [x] [![][shield:require-ksptl]][ksptl:release]
+  * [x] [![][shield:require-mm]][mm:release]
   * [x] [![][shield:support-rpm]][rpm:release]
   * [x] [![][shield:support-alcor]][alcor:release]
   * [x] [![][shield:support-toolbar]][toolbar:release] 
@@ -859,7 +868,7 @@ sneaky then they can of course be sneaky.
 [0c]: #top-0c-ai-disclaimer
 [1]: #top-1-installation-and-interoperability
 [1a]: #top-1a-installation
-[1b]: #top-1b-gamedata-layout
+[1b]: #top-1b-dependencies
 [1c]: #top-1c-texture-configurations
 [1d]: #top-1d-other-add-ons
 [2]: #top-2-types-of-scans
@@ -911,8 +920,8 @@ sneaky then they can of course be sneaky.
 [shield:jenkins-rel]: http://img.shields.io/jenkins/s/https/ksp.sarbian.com/jenkins/SCANsat-release.svg
 [shield:support-ksp]: http://img.shields.io/badge/for%20KSP-v1.12.x-bad455.svg
 [shield:support-rpm]: http://img.shields.io/badge/works%20with%20RPM-v0.28.x-a31f34.svg
-[shield:support-ksptl]: https://img.shields.io/badge/requires%20KSPTextureLoader-1.0.36+-84e0d7.svg
-[shield:support-mm]: http://img.shields.io/badge/works%20with%20MM-v3.x-40b7c0.svg
+[shield:require-ksptl]: https://img.shields.io/badge/requires%20KSPTextureLoader-1.0.47+-84e0d7.svg
+[shield:require-mm]: http://img.shields.io/badge/requires%20MM-v4.x-40b7c0.svg
 [shield:support-toolbar]: http://img.shields.io/badge/works%20with%20Blizzy's%20Toolbar-1.7.x-7c69c0.svg
 [shield:support-alcor]: http://img.shields.io/badge/works%20with%20ALCOR-0.9-299bc7.svg
 [shield:support-kspi]: http://img.shields.io/badge/works%20with%20Interstellar-1.x-a62374.svg
@@ -921,7 +930,7 @@ sneaky then they can of course be sneaky.
 [shield:support-epl]: http://img.shields.io/badge/works%20with%20EPL-5.5.x-ff8c00.svg
 [shield:support-ccfg]: https://img.shields.io/badge/works%20with%20Contract%20Configurator-1.20.x+-yellowgreen.svg
 [shield:ckan]: https://img.shields.io/badge/CKAN-Indexed-brightgreen.svg
-[shield:support-mechjeb]: http://img.shields.io/badge/works%20with%20MechJeb-2.5.8-lightgrey.svg
+[shield:support-mechjeb]: http://img.shields.io/badge/works%20with%20MechJeb-2.15.x-lightgrey.svg
 [shield:support-kopernicus]: http://img.shields.io/badge/works%20with%20Kopernicus-1.2.x-ff8c00.svg
 
 [shield:gittip-tg-img]: http://img.shields.io/gittip/technogeeky.png
@@ -959,23 +968,7 @@ sneaky then they can of course be sneaky.
 [SCANsat:dev-license]: https://github.com/S-C-A-N/SCANsat/blob/dev/SCANsat/LICENSE.txt
 [SCANsat:rel-license]: https://github.com/S-C-A-N/SCANsat/blob/release/SCANsat/LICENSE.txt
 
-[SCANsat:rel-dist-curseforge]: http://kerbal.curseforge.com/ksp-mods/www.example.com-SCANsat
-[SCANsat:rel-dist-curseforge-zip]: http://kerbal.curseforge.com/ksp-mods/www.example.com-SCANsat/files/latest
-
 [SCANsat:rel-dist-github]: https://github.com/S-C-A-N/SCANsat/releases
-[SCANsat:rel-dist-github-zip]: https://github.com/S-C-A-N/SCANsat/releases/download/www.example.com/SCANsat.zip
-
-[SCANsat:rel-dist-kerbalstuff]: http://beta.kerbalstuff.com/mod/www.example.com/SCANsat
-[SCANsat:rel-dist-kerbalstuff-zip]: http://beta.kerbalstuff.com/mod/www.example.com/SCANsat/download/www.example.com
-
-[SCANsat:dev-dist-curseforge]: https://www.example.com
-[SCANsat:dev-dist-curseforge-zip]: https://www.example.com
-
-[SCANsat:dev-dist-github]: https://github.com/S-C-A-N/SCANsat/releases/tag/www.example.com
-[SCANsat:dev-dist-github-zip]: https://github.com/S-C-A-N/SCANsat/releases/download/www.example.com/SCANsat.zip
-
-[SCANsat:dev-dist-kerbalstuff]: http://beta.kerbalstuff.com/mod/www.example.com/SCANsat
-[SCANsat:dev-dist-kerbalstuff-zip]: http://beta.kerbalstuff.com/mod/www.example.com/SCANsat/download/www.example.com
 
 [IAT]: http://forum.kerbalspaceprogram.com/threads/75854
 [IAT:kerbin-system]: http://forum.kerbalspaceprogram.com/threads/75854?p=#1

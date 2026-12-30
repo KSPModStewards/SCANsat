@@ -13,13 +13,18 @@
  */
 #endregion
 
+using CommNet.Network;
 using KSPTextureLoader;
 using SCANsat.SCAN_Map;
+using SCANsat.SCAN_Reflection;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Runtime.CompilerServices;
 using Unity.Collections;
 using UnityEngine;
+using UnityEngine.Experimental.Rendering;
 using Log = KSPCommunityLib.Logging.Log;
 
 namespace SCANsat
@@ -27,97 +32,75 @@ namespace SCANsat
 	// Texture type defines the index order for bundled textures stored in a list / array.
 	enum TextureType
 	{
-		Color = 0,
-		Height = 1,
-		Normal = 2,
-		Emissive = 3,
-		Total = 4
+		Color,
+		Height,
+		Normal,
+		Emissive,
+		CloudPattern,
+		Biome,
+		Total
+	}
+
+	public class TextureAtlas
+	{
+		public static string gameData = Directory.GetParent(KSPUtil.ApplicationRootPath).FullName.Replace("\\", "/") + "/GameData/";
+
+		private Dictionary<CelestialBody, SCANtextures> bodyTextures = new Dictionary<CelestialBody, SCANtextures>();
+
+		public TextureAtlas()
+		{
+			foreach (CelestialBody body in FlightGlobals.Bodies)
+			{
+				ConfigNode bodyNode = null;
+				foreach (ConfigNode node in GameDatabase.Instance.GetConfigNodes("SCANSAT_BODY_TEXTURES"))
+				{
+					if (node.GetValue("name") == body.name)
+					{
+						bodyNode = node;
+						SCANUtil.SCANlog($"[{body.name}] SCANSAT_BODY_TEXTURES config detected.");
+						break;
+					}
+				}
+				bodyTextures.Add(body, new SCANtextures(body, bodyNode, gameData));
+			}
+		}
 	}
 
 	/// <summary>
-	/// Per-body Visual-map texture sources - every texture one body owns lives here. Reads the body's
-	/// SCANSAT_BODY_TEXTURES node (if any) into resolved absolute paths and memory-maps each declared file
-	/// through KSPTextureLoader's CPU-texture API (LoadCPUTexture -> CPUTextureHandle/CPUTexture2D): the
-	/// handle keeps a read-only mapping of the whole file alive, and the CPUTexture2D inside it describes
-	/// every mip level (dimensions, count, format) and exposes all pixel bytes as one NativeArray.
-	/// <para>
-	/// Nothing is decompressed on the CPU and nothing extra is kept in RAM. To show a map at some width,
-	/// the mip that covers it is picked from the mapping's own metadata and that single level - which is
-	/// just a contiguous slice of the mapped bytes - is uploaded to the GPU with one LoadRawTextureData
-	/// memcpy (see loadMip). A file whose header claims no mip chain (RSS ships most PluginData maps as
-	/// one 16K level) instead gets its base level blitted down to a RenderTexture sized for the request,
-	/// and that - not the full-size upload - is what stays resident in scaledTextures. The old split
-	/// between this class's CPUTexture2D fields and SCANddsHeader's file parsing is gone: SCANddsHeader
-	/// used to re-derive from the DDS header exactly what the memory-mapped CPUTexture2D already knows,
-	/// and its byte-range checks are now done against the mapped bytes themselves.
-	/// </para>
-	/// <para>
-	/// Biome data (Kopernicus BiomeMap) is not a file and follows the scene rather than a body's Visual
-	/// maps: BiomeTextureFor builds it on first ask, caches it for the session and ReleaseBiomeTextures
-	/// frees it with the scene - deliberately outside the per-handler lifetime below.
-	/// </para>
+	/// Per-body Visual-map texture sources. If body has a SCANSAT_BODY_TEXTURES node, textures are memory-mapped
+	/// through KSPTextureLoader's CPU-texture, otherwise fall back to ScaledSpace material textures.
 	/// </summary>
 	public class SCANtextures
 	{
 		public CelestialBody body;
 
-		/*
-		 * Resolved absolute paths from a SCANSAT_BODY_TEXTURES node; null when not declared.
-		 */
-		public static string gameData = Directory.GetParent(KSPUtil.ApplicationRootPath).FullName.Replace("\\", "/") + "/GameData/";
-		public static string[] mapPaths = new string[(int)TextureType.Total];
-		/* Storage arrays for this body's textures, indexed by TextureType. Instantiated by filepath. */
-
 		// The memory maps themselves. A CPUTextureHandle owns its mapping (and the CPUTexture2D that
 		// points into it) until disposed exactly once - GetTexture does not acquire a second reference -
 		// so the handles are kept here for as long as their textures are read from, and released in Release().
 		private CPUTextureHandle[] textureHandles = new CPUTextureHandle[(int)TextureType.Total];
-
-		// The whole file, mapped: metadata (Width/Height/MipCount/Format) plus every pixel byte of the
-		// mip chain as one NativeArray. This is what mip selection and the per-level GPU upload read from.
 		private CPUTexture2D[] memoryMappedTextures = new CPUTexture2D[(int)TextureType.Total];
 
-		// What actually goes to the shader: a single-mip Texture2D uploaded out of the mapping, or - for a
-		// file with no mip chain whose base level is too big to keep - a RenderTexture holding its GPU downscale.
+		// What actually goes to the shader: either downscaled textures from memory mapping or a blitted ScaledSpace copy
+		// Also store the format since Render Textures don't...
 		private Texture[] scaledTextures = new Texture[(int)TextureType.Total];
+		private TextureFormat[] scaledTextureFormats = new TextureFormat[(int)TextureType.Total];
 
-		// The mip level each scaledTextures entry holds (-1: nothing yet), so later calls only ever grow it.
-		private int[] scaledTextureMipLevels = new int[(int)TextureType.Total];
+		// The mip level each scaledTextures entry holds (-1: nothing yet, or a ScaledSpace copy whose growth is
+		// governed by width alone), so later calls only ever grow it.
+		private int[] scaledTextureMipLevels = Enumerable.Repeat(-1, (int)TextureType.Total).ToArray();
 
-		// Slots whose file was rejected - unmappable, implausible header, or a level the mapped bytes do not
-		// cover. Logged once per handler, never retried: a body in this state falls back like any other.
-		private readonly HashSet<int> failedSlots = new HashSet<int>();
+		// Invalid textures
+		private readonly HashSet<TextureType> failedTextures = new HashSet<TextureType>();
 
-		// Biome Map + Fields to read Kopernicus attributes
-		private static readonly Dictionary<CelestialBody, Texture2D> biomeTextures = new Dictionary<CelestialBody, Texture2D>();
+		// A completed CPU-sampled elevation grid retained for later maps at exactly its size (PublishCpuElevation).
+		private float[,] retainedHeightGrid;
+
+		// Map Fields to read Kopernicus attributes
 		private static readonly System.Reflection.FieldInfo mapData = typeof(MapSO).GetField("_data", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
 		private static readonly System.Reflection.FieldInfo mapWidth = typeof(MapSO).GetField("_width", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
 		private static readonly System.Reflection.FieldInfo mapHeight = typeof(MapSO).GetField("_height", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
 		private static readonly System.Reflection.FieldInfo mapRowWidth = typeof(MapSO).GetField("_rowWidth", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
 		private static readonly System.Reflection.FieldInfo mapBpp = typeof(MapSO).GetField("_bpp", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-
-		private static HashSet<string> configuredBodies;
-		private static readonly HashSet<string> failedColorBodies = new HashSet<string>();
-		// Declared paths found missing: a body's paths are resolved again each time one of its Visual maps opens, so
-		// the warning is given once a session (Sol's Mirage build ships no maps for 22 bodies, by design)
-		private static readonly HashSet<string> missingPaths = new HashSet<string>();
-
-		public bool HasConfig
-		{
-			get
-			{
-				bool result = false;
-				for (int i = 0; i < (int)TextureType.Total; i++)
-				{
-					if (mapPaths[i] != null)
-					{
-						result = true;
-						break;
-					}
-				}
-				return result;
-			}
-		}
 
 		public Texture ColorTexture
 		{
@@ -135,21 +118,20 @@ namespace SCANsat
 		{
 			get { return scaledTextures[(int)TextureType.Emissive]; }
 		}
-
-		/// <summary>This body's colour map is mapped but its level could not be uploaded: the cfg cannot serve this body's Visual map.</summary>
-		public bool ColorFailed
+		public Texture CloudPatternTexture
 		{
-			get { return failedSlots.Contains((int)TextureType.Color); }
+			get { return scaledTextures[(int)TextureType.CloudPattern]; }
+		}
+		public Texture BiomeTexture
+		{
+			get { return scaledTextures[(int)TextureType.Biome]; }
 		}
 
-		/// <summary>Which normal-map channel carries Y for the shader: 1 = green (DXT5nm, BC5), 0 = blue.</summary>
+		/// <summary>Which normal-map channel carries Y for the shader: 1 = green (DXT5nm, BC5), 0 = blue. The mapped
+		/// file decides when one was declared; otherwise whatever the ScaledSpace fallback blitted from does.</summary>
 		public int NormalYChannel
 		{
-			get
-			{
-				CPUTexture2D memtex = memoryMappedTextures[(int)TextureType.Normal];
-				return memtex == null ? 0 : NormalYChannelFor(memtex.Format);
-			}
+			get { return NormalYChannelFor(scaledTextureFormats[(int)TextureType.Normal]); }
 		}
 
 		public static int NormalYChannelFor(TextureFormat format)
@@ -169,7 +151,7 @@ namespace SCANsat
 		 * CPUTexture2D.GetRawTextureData() is every pixel byte the loader mapped - from just past the DDS
 		 * header to end of file - with the levels running one after another, which is exactly the layout a
 		 * DDS stores them in. The helpers below walk that layout from the mapping's own Width/Height/MipCount/Format;
-		 * nothing parses the file here any more (that was SCANddsHeader), and loadMip checks each level's range
+		 * nothing parses the file here any more (that was SCANddsHeader), and LoadMip checks each level's range
 		 * against the mapped length, so a header claiming more chain than the file holds fails on the level
 		 * that runs off the end instead of handing the GPU garbage.
 		 */
@@ -290,96 +272,49 @@ namespace SCANsat
 		/// </summary>
 		private static bool downscaleSize(CPUTexture2D memtex, int targetWidth, out int w, out int h)
 		{
-			w = 0;
-			h = 0;
+			long msize = getDownscaleSize(memtex.Width, memtex.Height, BytesPerPixel(memtex.Format), targetWidth, out w, out h);
+			return msize < MipBytes(memtex, 0);
+		}
 
-			if (memtex.MipCount != 1)
-			{
-				return false;
-			}
+		private static bool downscaleSize(Texture2D tex, int targetWidth, out int w, out int h)
+		{
+			return getDownscaleSize(tex.width, tex.height, BytesPerPixel(tex.format), targetWidth, out w, out h) > 0;
+		}
 
-			w = Mathf.Min(memtex.Width, Mathf.NextPowerOfTwo(Mathf.Max(1, targetWidth) * 2));
-			h = Mathf.Max(1, (int)((long)w * memtex.Height / memtex.Width));
+		private static long getDownscaleSize(int width, int height, int bpp, int targetWidth, out int w, out int h)
+		{
+			w = Mathf.Min(width, Mathf.NextPowerOfTwo(Mathf.Max(1, targetWidth) * 2));
+			h = Mathf.Max(1, (int)((long)w * height / width));
 
 			// ARGB32, so the budget bites sooner than on a compressed mip: 4096x2048 is exactly 32 MiB.
-			while (w > 1 && (long)w * h * 4 > TextureBudget)
+			while (w > 1 && (long)w * h * bpp > TextureBudget)
 			{
 				w >>= 1;
-				h = Mathf.Max(1, (int)((long)w * memtex.Height / memtex.Width));
+				h = Mathf.Max(1, (int)((long)w * height / width));
 			}
 
-			return (long)w * h * 4 * 2 < MipBytes(memtex, 0);
+			w = Mathf.Min(w, SystemInfo.maxTextureSize);
+			h = Mathf.Min(h, SystemInfo.maxTextureSize);
+
+			return (long)w * h * bpp;
 		}
 
-		/// <summary>True when a SCANSAT_BODY_TEXTURES node declares a colorMap for the body and the file is there (cached from GameDatabase).</summary>
-		/// Whether the file actually loads is another matter, so the OnDemand paths ask UseConfigFor, not
-		/// this. A declared file the install does not have is no source at all: Sol's Mirage build ships
-		/// no colour map for the bodies Mirage draws, and those need their ScaledSpace textures paged in
-		/// like any other body.
-		public static bool HasConfigFor(CelestialBody b)
-		{
-			if (b == null)
-			{
-				return false;
-			}
-
-			if (configuredBodies == null)
-			{
-				configuredBodies = new HashSet<string>();
-
-				foreach (ConfigNode node in GameDatabase.Instance.GetConfigNodes("SCANSAT_BODY_TEXTURES"))
-				{
-					string name = node.GetValue("name");
-
-					if (!string.IsNullOrEmpty(name))
-					{
-						configuredBodies.Add(name);
-					}
-				}
-			}
-
-			return configuredBodies.Contains(b.name);
-		}
-
-		/// <summary>
-		/// True while the cfg really is this body's Visual source: a node declares a colorMap and that
-		/// file has not failed to load. Only then can Kopernicus OnDemand be left alone - once the
-		/// declared colour map is unusable the body needs its own ScaledSpace textures like any other.
-		/// Static, so it still answers after the body's SCANtextures handler has been released.
-		/// </summary>
-		public static bool UseConfigFor(CelestialBody b)
-		{
-			return HasConfigFor(b) && !failedColorBodies.Contains(b.name);
-		}
-
-		/// <summary>Records a failed colorMap; true the first time, so the caller logs once per session.</summary>
-		public static bool MarkColorFailed(CelestialBody b)
-		{
-			return b != null && failedColorBodies.Add(b.name);
-		}
-
-		public SCANtextures(CelestialBody b)
+		public SCANtextures(CelestialBody b, ConfigNode node, string gameDataFolder)
 		{
 			body = b;
 
-			for (int i = 0; i < scaledTextureMipLevels.Length; i++)
-			{
-				scaledTextureMipLevels[i] = -1;
-			}
-
 			// Allow cfg definitions for custom planet packs: all paths relative to GameData.
-			foreach (ConfigNode node in GameDatabase.Instance.GetConfigNodes("SCANSAT_BODY_TEXTURES"))
-			{
-				if (node.GetValue("name") == b.name)
+			if (node != null) {
+				if (node.GetValue("name") != b.name)
 				{
-					MapTextures(node);
-					break;
+					throw new FormatException($"Cannot assign {node.GetValue("name")} to CelestialBody {b.name}");
 				}
+				MapTextures(node, gameDataFolder);
 			}
 		}
 
 		/* Resolve texture paths */
-		private bool resolve(TextureType textype, string cfgPath)
+		private bool resolve(TextureType textype, string gameDataFolder, string cfgPath)
 		{
 			if (string.IsNullOrEmpty(cfgPath))
 			{
@@ -387,17 +322,13 @@ namespace SCANsat
 			}
 
 			cfgPath = cfgPath.Replace("\\", "/");
-			string path = gameData + cfgPath;
+			string path = gameDataFolder + cfgPath;
 			if (!File.Exists(path))
 			{
-				if (missingPaths.Add(path))
-				{
-					SCANUtil.SCANlog($"[WARNING] SCANSAT_BODY_TEXTURES path \"GameData/{cfgPath}\" does not exist.");
-				}
+				SCANUtil.SCANlog($"[WARNING] SCANSAT_BODY_TEXTURES path \"GameData/{cfgPath}\" does not exist.");
 				return false;
 			}
 
-			mapPaths[(int)textype] = path;
 			CPUTextureHandle handle = TextureLoader.LoadCPUTexture(path);
 
 			try
@@ -418,39 +349,36 @@ namespace SCANsat
 			}
 			catch (Exception e)
 			{
-				handle.Dispose();
-				failSlot((int)textype, "could not be memory-mapped: " + e.Message);
+				handle.Dispose();																				
+				failSlot(textype, $"{path}: could not be memory-mapped - {e.Message}");
 				Log.Exception(e);
 				return false;
 			}
 		}
 
-		private void MapTextures(ConfigNode node)
+		private void MapTextures(ConfigNode node, string gameDataFolder)
 		{
 			string addedMaps = "";
-			if (resolve(TextureType.Color, node.GetValue("colorMap"))) { addedMaps += "Color, "; }
-			if (resolve(TextureType.Height, node.GetValue("heightMap"))) { addedMaps += "Height, "; }
-			if (resolve(TextureType.Normal, node.GetValue("normalMap"))) { addedMaps += "Normal, "; }
-			if (resolve(TextureType.Emissive, node.GetValue("emissiveMap"))) { addedMaps += "Emissive, "; }
+			if (resolve(TextureType.Color, gameDataFolder, node.GetValue("colorMap"))) { addedMaps += "Color, "; }
+			if (resolve(TextureType.Height, gameDataFolder, node.GetValue("heightMap"))) { addedMaps += "Height, "; }
+			if (resolve(TextureType.Normal, gameDataFolder, node.GetValue("normalMap"))) { addedMaps += "Normal, "; }
+			if (resolve(TextureType.Emissive, gameDataFolder, node.GetValue("emissiveMap"))) { addedMaps += "Emissive, "; }
+			if (resolve(TextureType.CloudPattern, gameDataFolder, node.GetValue("cloudPatternMap"))) { addedMaps += "Cloud Pattern, "; }
+			// Biome maps are always built from the Kopernicus R8 texture in ScaledSpace. No cfg path.
 
 			SCANUtil.SCANlog($"[{body.name}] Memory Mapped textures: {(addedMaps.Length > 0 ? addedMaps.TrimEnd(',', ' ') : "none")}");
 		}
 
-		/// <summary>Records a rejected slot once and says why; the colour map additionally tells the static
-		/// state, so OnDemand stops trusting the cfg for this body (see UseConfigFor) even after this handler goes.</summary>
-		private void failSlot(int slot, string message)
+		/// <summary>Records a rejected slot once and says why; the colour map additionally tells the static state,
+		/// so OnDemand stops trusting the cfg for this body (see UseConfigFor) even after this handler goes.</summary>
+		private void failSlot(TextureType type, string message)
 		{
-			if (!failedSlots.Add(slot))
+			if (!failedTextures.Add(type))
 			{
 				return;
 			}
 
-			Log.Error($"[{body.name}] {mapPaths[slot]}: {message}");
-
-			if ((TextureType)slot == TextureType.Color)
-			{
-				MarkColorFailed(body);
-			}
+			Log.Error($"[{body.name}] {message}");
 		}
 
 		/// <summary>
@@ -459,93 +387,93 @@ namespace SCANsat
 		/// Blocks on the upload - one level's bytes are memcpy'd from the mapping into GPU memory, at most
 		/// TextureBudget worth (mip 3 of a 16K DXT5 map is 2 MiB; its base mip would be 128 MiB).
 		/// </summary>
-		public bool EnsureAllLoaded(int targetWidth)
+		public void EnsureAllLoaded(int targetWidth)
 		{
 			for (int i = 0; i < (int)TextureType.Total; i++)
 			{
 				resetIfDeviceLost((TextureType)i);
-				loadMip((TextureType)i, targetWidth);
+				LoadMip((TextureType)i, targetWidth);
 			}
-
-			return scaledTextures[(int)TextureType.Color] != null;
 		}
 
 		public bool EnsureVisualLoaded(int targetWidth)
 		{
-			resetIfDeviceLost(TextureType.Color);
-			loadMip(TextureType.Color, targetWidth);
-			resetIfDeviceLost(TextureType.Normal);
-			loadMip(TextureType.Normal, targetWidth);
-			resetIfDeviceLost(TextureType.Emissive);
-			loadMip(TextureType.Emissive, targetWidth);
+			TextureType[] types = { TextureType.Color, TextureType.Normal, TextureType.CloudPattern, TextureType.Emissive };
+			foreach (TextureType type in types)
+			{
+				resetIfDeviceLost(type);
+				LoadMip(type, targetWidth);
+			}
 
-			return scaledTextures[(int)TextureType.Color] != null;
+			return ColorTexture != null;
 		}
 
-		public void EnsureHeightLoaded(int targetWidth)
+		public bool EnsureHeightLoaded(int targetWidth)
 		{
 			resetIfDeviceLost(TextureType.Height);
-			loadMip(TextureType.Height, targetWidth);
+			LoadMip(TextureType.Height, targetWidth);
+			return HeightTexture != null;
 		}
 
-		private void loadMip(TextureType type, int targetWidth)
+		public bool EnsureBiomeLoaded()  // Biome map R8 and smaller - no need to downscale
+		{
+			if (scaledTextures[(int)TextureType.Biome] != null)
+			{
+				return scaledTextures[(int)TextureType.Biome];
+			}
+
+			BuildBiomeTexture();
+			return BiomeTexture != null;
+		}
+
+		// Load / upgrade the texture type up to the available MaxTextureSize. Utilize mip levels if available
+		private void LoadMip(TextureType type, int targetWidth)
 		{
 			int slot = (int)type;
 			CPUTexture2D memtex = memoryMappedTextures[slot];
-
-			if (memtex == null || failedSlots.Contains(slot))
-			{
-				return;   // no file declared for this type, or it already rejected itself once
-			}
-
-			// Aim for about two texels per map pixel - bilinear at 1:1 looks soft next to the old full-res
-			// CPU sampling - unless that mip costs more than 32 MiB, then settle for a finer one (the zoom
-			// map at high magnification lands here, where the fine mips are already small).
-			int mip = MipForWidth(memtex, targetWidth * 2);
-
-			while (MipBytes(memtex, mip) > TextureBudget && mip + 1 < memtex.MipCount)
-			{
-				mip += 1;
-			}
-
-			// The width this call would end up holding: the mip's own, or - for a file with no mip
-			// chain, where a downscale replaces the base level - the downscale's.
-			bool downscale = downscaleSize(memtex, targetWidth, out int dsWidth, out int dsHeight);
-			int wantWidth = downscale ? dsWidth : MipWidth(memtex, mip);
-
-			// Only ever grow, and never shrink. The mip compare alone is not enough: a file with one
-			// level always picks mip 0, so once loaded every later call - however much wider the map
-			// asking - matched "mip >= loadedMip" and returned, and the GPU downscale stayed at whatever
-			// the first caller wanted (small map at 360 px -> 1024x512, and then the big map at 1440 and
-			// a 4096 export both composited from that).
 			Texture tex = scaledTextures[slot];
+			TextureFormat srcFormat = TextureFormat.ARGB32;
 			int loadedMip = scaledTextureMipLevels[slot];
 
-			if (tex != null && mip >= loadedMip && wantWidth <= tex.width)
-			{
-				return;   // already holding this mip or a larger one, at this width or wider
-			}
-
-			// The level's bytes are a contiguous slice of the mapping - no header parsing, no decompression.
-			// A file whose claimed chain runs past what was mapped (a truncated write, a lying dwMipMapCount)
-			// is caught here against the mapped length, per level, exactly as SCANddsHeader's range check
-			// used to catch it against the file length.
-			NativeArray<byte> chain = memtex.GetRawTextureData();   // zero-copy view over the mapped bytes; not ours to dispose
-			long offset = MipOffset(memtex, mip);
-			long length = MipBytes(memtex, mip);
-
-			if (offset + length > chain.Length || length > int.MaxValue)
-			{
-				failSlot(slot, $"mip {mip} ({MipWidth(memtex, mip)}x{MipHeight(memtex, mip)} {memtex.Format}) needs bytes "
-					+ $"{offset} to {offset + length}, but only {chain.Length} are mapped past the header - "
-					+ "the file does not hold the mip chain its header claims");
-				return;
-			}
-
 			float start = Time.realtimeSinceStartup;
+			int width = 0;
+			int height = 0;
+			bool blitTexture = true;
+			int newMipLevel = -1;   // what scaledTextureMipLevels holds once this call's copy is in place (-1: a ScaledSpace copy, governed by width alone)
+			Texture result;
 
-			try
+			if (memtex != null && !failedTextures.Contains(type))
 			{
+				// Aim for ~ two texels per map pixel if possible - bilinear at 1:1 looks soft. Settle for a coarser
+				// level than that only when this one costs more than TextureBudget (the zoom map at high magnification
+				// lands here, where the fine mips are already small).
+				int mip = MipForWidth(memtex, targetWidth * 2);
+				while (MipBytes(memtex, mip) > TextureBudget && mip + 1 < memtex.MipCount) { mip += 1; }
+
+				// The width this call would end up holding: the mip's own, or - for a file with no mip chain, where
+				// a GPU downscale replaces the base level - the downscale's.
+				blitTexture = downscaleSize(memtex, targetWidth, out width, out height);
+				int wantWidth = blitTexture ? width : MipWidth(memtex, mip);
+
+				if (tex != null && mip >= loadedMip && wantWidth <= tex.width)
+				{
+					return;   // already holding this mip or a larger one, at this width or wider
+				}
+
+				// The mip level's bytes are a contiguous slice of the mapping - no header parsing, no decompression.
+				// A file whose claimed chain runs past what was mapped (a truncated write, a lying dwMipMapCount) is
+				// caught here against the mapped length, per level, exactly as SCANddsHeader's range check used to.
+				NativeArray<byte> chain = memtex.GetRawTextureData();   // zero-copy view over the mapped bytes; not ours to dispose
+				long offset = MipOffset(memtex, mip);
+				long length = MipBytes(memtex, mip);
+
+				if (offset + length > chain.Length || length > int.MaxValue)
+				{
+					throw new InvalidOperationException($"[{body.name}] {type} mip {mip} ({MipWidth(memtex, mip)}x{MipHeight(memtex, mip)} {memtex.Format}) needs bytes "
+						+ $"{offset} to {offset + length}, but only {chain.Length} are mapped past the header - "
+						+ "the file does not hold the mip chain its header claims");   // serious file corruption: fail loudly rather than hand the GPU garbage
+				}
+
 				Texture2D loaded = new Texture2D(MipWidth(memtex, mip), MipHeight(memtex, mip), memtex.Format, false)
 				{
 					name = $"SCANsat {body.name} {type.ToString().ToLowerInvariant()} mip{mip}",
@@ -554,50 +482,162 @@ namespace SCANsat
 					filterMode = FilterMode.Bilinear,
 				};
 
-				// One memcpy of just this level's blocks/texels out of the mapping and into GPU memory. KSP
-				// runs in gamma colour space, so - as in every SCANsat release before the loader integration -
-				// the raw bytes are what the shader samples; a runtime Texture2D has no sRGB/linear flag to set here.
+				// One memcpy of just this level's blocks/texels out of the mapping and into GPU memory. KSP runs in
+				// gamma colour space, so - as in every SCANsat release before the loader integration - the raw bytes
+				// are what the shader samples; a runtime Texture2D has no sRGB/linear flag to set here.
 				loaded.LoadRawTextureData(chain.GetSubArray((int)offset, (int)length));
 				loaded.Apply(false, true);   // upload, then drop any CPU-side copy: the mapping stays for the next mip
 
-				Texture result = loaded;
-				string note = "";
-
-				// No mip chain to choose from, so the only level is the full-size one (RSS ships most of
-				// its PluginData maps that way: 16K, one level, 128 MiB). When a GPU downscale that covers
-				// the request is clearly smaller, keep that instead and release the base level - the
-				// transient cost is the same, the resident cost drops from 128 MiB to 2.
-				if (downscale)
+				result = loaded;
+				srcFormat = memtex.Format;
+				newMipLevel = mip;
+			}
+			else if (tex == null && !failedTextures.Contains(type))
+			{
+				// No memory-mapped file - get ScaledSpace material texture instead
+				if (!getScaledSpaceTexture(type, out Texture src) || src == null)
 				{
-					long rtBytes = (long)dsWidth * dsHeight * 4;
-
-					RenderTexture rt = new RenderTexture(dsWidth, dsHeight, 0, RenderTextureFormat.ARGB32);
-					rt.name = $"SCANsat {body.name} {type.ToString().ToLowerInvariant()} downscale";
-					rt.wrapModeU = TextureWrapMode.Repeat;
-					rt.wrapModeV = TextureWrapMode.Clamp;
-					rt.filterMode = FilterMode.Bilinear;
-					rt.useMipMap = false;
-					rt.Create();
-					Graphics.Blit(loaded, rt);
-					UnityEngine.Object.Destroy(loaded);
-					result = rt;
-					note = $"; no mip chain, kept a {dsWidth}x{dsHeight} GPU downscale ({rtBytes / 1048576f:F1} MiB) and released the base level";
+					failSlot(type, $"has no ScaledSpace {type.ToString().ToLowerInvariant()} texture.");
+					return;   // nothing serves this type at all, or the material only holds a 1x1 OnDemand placeholder
 				}
 
+				// Material textures are always Texture2D in practice; format lives there rather than on Texture.
+				result = src;
+				srcFormat = (src as Texture2D)?.format ?? TextureFormat.ARGB32;
+				getDownscaleSize(src.width, src.height, BytesPerPixel(srcFormat), targetWidth, out width, out height);
+			}
+			else
+			{
+				return;   // already holding a ScaledSpace copy, and its width is governed by targetWidth alone
+			}
+
+			try
+			{
 				destroyTexture(tex);
 
-				scaledTextures[slot] = result;
-				scaledTextureMipLevels[slot] = mip;
+				if (blitTexture)  // Resize the texture by blitting to a downscaled render texture
+				{
+					RenderTextureFormat rtf = GraphicsFormatUtility.GetRenderTextureFormat(GraphicsFormatUtility.GetGraphicsFormat(srcFormat, false));
+					RenderTexture rt = new RenderTexture(width, height, 0, rtf)
+					{
+						name = $"SCANsat {body.name} {type.ToString().ToLowerInvariant()} downscale",
+						wrapModeU = TextureWrapMode.Repeat,
+						wrapModeV = TextureWrapMode.Clamp,
+						filterMode = FilterMode.Bilinear,
+						useMipMap = false,
+					};
+					rt.Create();
+					Graphics.Blit(result, rt);
+					destroyTexture(result);
+				}
 
-				SCANUtil.SCANlog("[{0}] {1}: mip {2}/{3} ({4}x{5} {6}, {7:F1} MiB at mapped offset {8}) for target width {9}px in {10:F0} ms{11}",
-					body.name, type.ToString().ToLowerInvariant() + "Map", mip, memtex.MipCount, MipWidth(memtex, mip), MipHeight(memtex, mip),
-					memtex.Format, length / 1048576f, offset, targetWidth, (Time.realtimeSinceStartup - start) * 1000f, note);
+				scaledTextures[slot] = result;
+				scaledTextureFormats[slot] = srcFormat;
+				scaledTextureMipLevels[slot] = newMipLevel;
+
+				string source = memtex != null ? $"mapped {memtex.Width}x{memtex.Height}, mip {newMipLevel}" : "ScaledSpace";
+				SCANUtil.SCANlog($"[{body.name}]: loaded {type} Map from {source} for target width {targetWidth}px in { (Time.realtimeSinceStartup - start) * 1000f:F0} ms.");
 			}
 			catch (Exception e)
 			{
-				failSlot(slot, $"mip {mip} failed to upload");
+				failSlot(type, $"{type} map could not be uploaded to the GPU");
 				Log.Exception(e);
 			}
+		}
+
+		// CPU Texture Selection
+		void GetVisualMapTexturesForBody(out Material material, out string gasRampTextureName, out string colorMapTextureName, out string normalMapTextureName)
+		{
+			material = null;
+			colorMapTextureName = null;
+			normalMapTextureName = null;
+			gasRampTextureName = null;
+
+			if (body.scaledBody == null)
+			{
+				return;
+			}
+
+			MeshRenderer scaledMesh = body.scaledBody.GetComponent<MeshRenderer>();
+
+			if (scaledMesh == null)
+			{
+				return;
+			}
+
+			material = scaledMesh.sharedMaterial; // TODO: what if there are multiple materials?  do we need to check all of them?
+			string shaderName = material.shader.name;
+
+			// Some Gas Giants (eg. Jool) builds their colour maps by looking a cloud PATTERN up in a 1-D
+			// gradient. Jool's _CloudColorMap is a 2x4096 ramp of greens - and both patterns are masks:
+			//    _CloudPatternTexture keeps one cloud layer in red and another in green,
+			//     _DetailCloudPatternTexture is a single-channel BC4 detail that the shader TILES.
+			// Hand the shader the un-tiled pattern plus the ramp instead (SCANVisualComposite's _GasGiant branch).
+			// Decided by what the material actually has, not by the shader's name, so a stripped or
+			// re-shadered gas giant (Kopernicus, planet packs) is judged on its own textures; KSP's
+			// low-quality gas giant material has a real _MainTex and falls through to the checks below.
+			if (material.HasProperty("_CloudPatternTexture") && material.HasProperty("_CloudColorMap"))
+			{
+				colorMapTextureName = "_CloudPatternTexture";
+				gasRampTextureName = "_CloudColorMap";
+			}
+			else if (material.HasProperty("_ColorMap"))
+			{
+				colorMapTextureName = "_ColorMap";
+			}
+			else if (material.HasProperty("_MainTex"))
+			{
+				colorMapTextureName = "_MainTex";
+			}
+
+			if (material.HasProperty("_BumpMap"))
+			{
+				normalMapTextureName = "_BumpMap";
+			}
+			else if (material.HasProperty("_NormalMap"))
+			{
+				normalMapTextureName = "_NormalMap";
+			}
+		}
+		internal bool getScaledSpaceTexture(TextureType type, out Texture tex)
+		{
+			tex = null;
+			GetVisualMapTexturesForBody(out Material material, out string gasRampTextureName, out string colorMapTextureName, out string normalMapTextureName);
+
+			if (material == null)
+			{
+				return false;
+			}
+
+			bool valid_map = false;
+			if (colorMapTextureName != null && type == TextureType.Color)
+			{
+				tex = material.GetTexture(colorMapTextureName);
+				valid_map = true;
+			}
+
+			if (normalMapTextureName != null && type == TextureType.Normal)
+			{
+				tex = material.GetTexture(normalMapTextureName);
+				valid_map = true;
+			}
+
+			// Non-null only for a gas giant, whose "colour map" is a cloud pattern (see
+			// GetVisualMapTexturesForBody): the gradient the composite looks that pattern up in.
+			if (gasRampTextureName != null && type == TextureType.CloudPattern)
+			{
+				tex = material.GetTexture(gasRampTextureName);
+				valid_map = true;
+			}
+
+			if (valid_map)
+			{
+				// The property existing says nothing about the texture being loaded: an OnDemand body whose
+				// ScaledSpace has not been paged in (or already unloaded again) reads null or a 1x1 placeholder.
+				return tex != null && tex.width > 1 && tex.height > 1;
+			}
+
+			return false;
 		}
 
 		/// <summary>A RenderTexture downscale loses its contents on a graphics device reset; rebuild it then.</summary>
@@ -624,7 +664,7 @@ namespace SCANsat
 			UnityEngine.Object.Destroy(t);
 		}
 
-		public void Release()
+		public void ReleaseAll()
 		{
 			for (int i = 0; i < (int)TextureType.Total; i++)
 			{
@@ -643,22 +683,84 @@ namespace SCANsat
 				memoryMappedTextures[i] = null;
 			}
 
-			failedSlots.Clear();
+			retainedHeightGrid = null;   // the grid goes with the handler that published it (see PublishCpuElevation)
+
+			failedTextures.Clear();
+		}
+
+		// Release the visual, normal, emissivity and cloud maps
+		public void ReleaseVisual()
+		{
+			TextureType[] types = { TextureType.Color, TextureType.Normal, TextureType.CloudPattern, TextureType.Emissive };
+			foreach (TextureType type in types)
+			{
+				int i = (int)type;
+				destroyTexture(scaledTextures[i]);
+				scaledTextures[i] = null;
+				scaledTextureMipLevels[i] = -1;
+
+				// Memory mapped textures do not take up resources, so leave in place in case another map is desired.
+			}
+		}
+
+		public void ReleaseHeight()
+		{
+			int i = (int)TextureType.Height;
+			destroyTexture(scaledTextures[i]);
+			scaledTextures[i] = null;
+			scaledTextureMipLevels[i] = -1;
+		}
+
+		public void ReleaseBiome()
+		{
+			int i = (int)TextureType.Biome;
+			destroyTexture(scaledTextures[i]);
+			scaledTextures[i] = null;
+			scaledTextureMipLevels[i] = -1;
+		}
+
+		/* ---- Retained CPU elevation grid -------------------------------------------------
+		 *
+		 * A completed geographic height cache (SCANmap's big_heightmap) handed over by the Altimetry/Slope pass
+		 * that sampled it, so a later map of this body at exactly the same size seeds from it instead of re-sampling
+		 * the globe (see SCANmap.PublishRetainedHeight / TrySeedRetainedHeight). Held by reference and mutated in
+		 * place by whoever seeded from it: the zero "unsampled" sentinel survives, so coverage growth since
+		 * publication is picked up per pixel either way. One grid per handler - the last completed pass wins - and
+		 * it goes with Release() like everything else this body owns.
+		 */
+
+		/// <summary>Retain a completed geographic elevation grid for later maps at exactly width x height.</summary>
+		internal void PublishCpuElevation(float[,] grid, int width, int height)
+		{
+			if (grid == null || grid.GetLength(0) != width || grid.GetLength(1) != height)
+			{
+				return;
+			}
+
+			retainedHeightGrid = grid;
+			SCANUtil.SCANdebugLog("[{0}] retained CPU elevation grid {1}x{2} for later maps at this size", body.bodyName, width, height);
+		}
+
+		/// <summary>The retained grid when this handler holds one at exactly width x height; false otherwise.</summary>
+		internal bool TryGetCpuElevation(int width, int height, out float[,] grid)
+		{
+			grid = retainedHeightGrid;
+			return grid != null && grid.GetLength(0) == width && grid.GetLength(1) == height;
 		}
 
 		/* ---- Biome maps ------------------------------------------------------------------
 		 *
-		 * Not files and not per-body Visual sources: the Kopernicus BiomeMap a data map's biome/height
-		 * passes sample, built once per body per session. They outlive individual SCANtextures handlers -
-		 * which are released when a body's last Visual map closes - and are freed with the scene instead
-		 * (SCANcontroller calls ReleaseBiomeTextures on teardown).
+		 * Not files and not per-body Visual sources: the Kopernicus BiomeMap a data map's biome/height passes
+		 * samples, built once for this body on first ask. EnsureBiomeTexture caches it in this handler and - because
+		 * handlers are released while another map may still be showing the body - in the session table above, which
+		 * ReleaseBiomeTextures frees with the scene (SCANcontroller calls it on teardown).
 		 */
 
-		internal static Texture2D BiomeTextureFor(CelestialBody body)
+		private void BuildBiomeTexture()
 		{
-			if (biomeTextures.TryGetValue(body, out Texture2D cached))
+			if (failedTextures.Contains(TextureType.Biome) || scaledTextures[(int)TextureType.Biome] != null)
 			{
-				return cached;
+				return;
 			}
 
 			Texture2D tex = null;
@@ -679,33 +781,22 @@ namespace SCANsat
 							filterMode = FilterMode.Point,
 							wrapMode = TextureWrapMode.Clamp,
 						};
-						global::Unity.Collections.NativeArray<byte> raw = tex.GetRawTextureData<byte>();
-						global::Unity.Collections.NativeArray<byte>.Copy(data, raw, w * h);
+						NativeArray<byte> raw = tex.GetRawTextureData<byte>();
+						NativeArray<byte>.Copy(data, raw, w * h);
 						tex.Apply(false, true);
+
+						scaledTextures[(int)TextureType.Biome] = tex;
+						scaledTextureFormats[(int)TextureType.Biome] = tex.format;
 						SCANUtil.SCANlog("[{0}] biome map on the GPU: {1}x{2}, {3} biomes", body.bodyName, w, h, map.Attributes.Length);
 					}
 				}
 			}
 			catch (Exception e)
 			{
-				KSPCommunityLib.Logging.Log.Exception(e);
-				if (tex != null) { UnityEngine.Object.Destroy(tex); }
-				tex = null;
+				Log.Exception(e);
+				failSlot(TextureType.Biome, $"biome map could not be built for {body.name}");
+				if (tex != null) { destroyTexture(tex); }
 			}
-
-			biomeTextures[body] = tex;
-			return tex;
-		}
-
-		/// <summary>Free the biome maps the height/biome passes uploaded (SCANcontroller, with the scene).</summary>
-		internal static void ReleaseBiomeTextures()
-		{
-			foreach (Texture2D tex in biomeTextures.Values)
-			{
-				if (tex != null) { UnityEngine.Object.Destroy(tex); }
-			}
-
-			biomeTextures.Clear();
 		}
 	}
 
