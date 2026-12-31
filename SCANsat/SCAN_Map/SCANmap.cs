@@ -34,7 +34,6 @@ namespace SCANsat.SCAN_Map
 				useCustomRange = true;   // the pre-pass fills the values in before the first row is revealed
 			}
 			pqs = SCANUtil.isValidPQSTerrain(body);
-			biomeMap = SCANtextures.BiomeTextureFor(body);
 			data = SCANUtil.getData(body);
 			if (data == null)
 			{
@@ -264,6 +263,10 @@ namespace SCANsat.SCAN_Map
 		// just a count of them.
 		private readonly Dictionary<int, float[,]> parkedHeightmaps = new Dictionary<int, float[,]>();
 		private readonly List<int> parkedOrder = new List<int>();   // least recently parked first
+
+		// Once-per-pass guard for PublishRetainedHeight: buildSlice reaches its stamp block on every frame
+		// after completion until the pass finishes. Reset by resetMap with everything else per pass.
+		private bool retainedGridPublished;
 		// Parked grids outlive a scene change, as the live one does, so this is a standing cost once you
 		// have browsed a few bodies. 32 MB is every body in an RSS system at the 720 default (about
 		// 1 MB each), seven of them at 1440, and none at all at a width where one grid cannot fit.
@@ -562,7 +565,6 @@ namespace SCANsat.SCAN_Map
 		private int resourceMapHeight = 2;
 		private double resourceMapScale = 1;
 		private bool randomEdges = true;
-		private double[] biomeIndex;
 		private int startLine;
 		private int stopLine;
 		bool holdAutoRange, heldRangeValid;   // HoldAutoRange, and whether heldMin/heldMax hold a range yet
@@ -590,7 +592,6 @@ namespace SCANsat.SCAN_Map
 			}
 
 			mapwidth = w;
-			biomeIndex = new double[mapwidth];
 			mapscale = mapwidth / 360f;
 			if (h <= 0)
 			{
@@ -605,8 +606,6 @@ namespace SCANsat.SCAN_Map
 			// Sized by ensureModeCaches on the next reset, for the mode that actually reads them: a
 			// window map that only ever shows Altimetry never allocates the biome index.
 			big_heightmap = null;
-			biome_indexmap = null;
-			biomeRowCached = null;
 			invalidateGpuDataCache();
 			resourceMapWidth = mapwidth;
 			resourceMapHeight = mapheight;
@@ -640,7 +639,6 @@ namespace SCANsat.SCAN_Map
 			}
 
 			mapwidth = w;
-			biomeIndex = new double[w];
 			resourceMapHeight = SCAN_Settings_Config.Instance.ResourceMapHeight;
 			resourceMapWidth = resourceMapHeight * 2;
 			resourceInterpolation = SCAN_Settings_Config.Instance.Interpolation;
@@ -653,13 +651,11 @@ namespace SCANsat.SCAN_Map
 			stopLine = mapheight - 1;
 			/* big map caching: sized per mode by ensureModeCaches on the reset below */
 			big_heightmap = null;
-			biome_indexmap = null;
-			biomeRowCached = null;
 			// Every parked grid is at the old width, so none of them can be handed back. Dropping them
 			// here is also what lets the budget below be a count: all parked grids share one size.
 			parkedHeightmaps.Clear();
 			parkedOrder.Clear();
-			// Just wiped big_heightmap/biome_indexmap. mapwidth is part of gpuConfigHash so
+			// Just wiped big_heightmap. mapwidth is part of gpuConfigHash so
 			// the stale claim can't match today, but the caches are empty either way - don't leave a
 			// "data is complete" flag standing behind them.
 			invalidateGpuDataCache();
@@ -678,12 +674,12 @@ namespace SCANsat.SCAN_Map
 			// Visual mode registers this body's textures with the controller (refreshVisualMapTexture) and
 			// nothing releases them when the owner simply goes away - an IVA exit, a vessel switch, a scene
 			// change. A stale claim also blocks every other map from freeing that body (the shared-body guard
-			// in UnloadVisualMapTexture), so release this source's claim here too. Idempotent: the per-source
+			// in UnloadMapTexture), so release this source's claim here too. Idempotent: the per-source
 			// slot is nulled first, then the guard, then the dictionary lookup, so an owner that already
 			// released (big map, zoom map, main map) just no-ops.
 			if (SCANcontroller.controller != null && body != null)
 			{
-				SCANcontroller.controller.UnloadVisualMapTexture(body, mSource);
+				SCANcontroller.controller.UnloadMapTexture(body, mSource);
 			}
 
 			if (coverageFlags != null) { UnityEngine.Object.Destroy(coverageFlags); coverageFlags = null; }
@@ -695,9 +691,7 @@ namespace SCANsat.SCAN_Map
 			if (visualRenderTex != null) { visualRenderTex.Release(); UnityEngine.Object.Destroy(visualRenderTex); visualRenderTex = null; }
 			if (exporter != null) { UnityEngine.Object.Destroy(exporter.gameObject); exporter = null; }
 			if (elevationTex != null) { UnityEngine.Object.Destroy(elevationTex); elevationTex = null; }
-			if (biomeIndexTex != null) { UnityEngine.Object.Destroy(biomeIndexTex); biomeIndexTex = null; }
 			elevationUpload.Release();
-			biomeUpload.Release();
 			if (resourceTex != null) { UnityEngine.Object.Destroy(resourceTex); resourceTex = null; }
 			if (paletteLUT != null) { UnityEngine.Object.Destroy(paletteLUT); paletteLUT = null; }
 			if (biomeLUT != null) { UnityEngine.Object.Destroy(biomeLUT); biomeLUT = null; }
@@ -706,30 +700,14 @@ namespace SCANsat.SCAN_Map
 			// bigmap/spotmap are STATIC: the SCANmap outlives this Destroy and gets reused next scene.
 			// Leaving dataTexKey stamped means resetMap's instant-recolour path matches on
 			// the next open with the same body+mode+projection+zoom, skips the whole sample sweep, and
-			// re-Blits from biomeIndexTex/elevationTex that are now null - a blank map until you switch
+			// re-Blits from elevationTex that are now null - a blank map until you switch
 			// body (which changes the hash) and back.
 			invalidateGpuDataCache();
 
-			// The managed caches too. bigmap/spotmap being STATIC is exactly why: without this their
-			// arrays stay resident for the whole session, across every scene change, for a window that
-			// may never open again - 4 MB of biome index and half a MB of resource cache on a 1440x720
-			// RSS map. The elevation caches are the exception - the live one and the parked ones alike:
-			// they hold PQS samples, which cost seconds to take on RSS (8188f282), and prepRow's
-			// "unsampled" check reuses them on the next pass even though the data textures are gone.
-			// ParkedHeightmapBudget is what bounds the parked ones. The biome index is one stock biome-map
-			// lookup per pixel to refill, and resetMap zeroes the resource cache on every pass anyway,
-			// so neither is worth carrying. ensureModeCaches re-sizes whatever the next pass reads.
-			biome_indexmap = null;
-			biomeRowCached = null;
+			// Clear resourceCache to free memory
 			resourceCache = null;
 		}
 
-		// The data caches, sized for the mode that is about to run and no other. Altimetry and Slope
-		// read the elevation cache; Biome reads the biome index, plus elevation only when it draws the
-		// underlay (_HasElevation); the resource layer is the only reader of resourceCache, and
-		// buildResourceCache sizes that one itself. Called from resetMap, so a pass always has what it
-		// needs before willRenderGPU is asked. A body with no PQS or no biome map samples nothing
-		// (gpuNoData - the shader draws static there), so it gets no cache at all.
 		private void ensureModeCaches()
 		{
 			if (mapwidth <= 0 || mapheight <= 0)
@@ -740,25 +718,81 @@ namespace SCANsat.SCAN_Map
 			// baseNone: the resource-only planet overlay, which resetMap leaves with nothing to build.
 			bool wantElev = !baseNone && pqs
 				&& (mType == mapType.Altimetry || mType == mapType.Slope || (mType == mapType.Biome && profile.BiomeUnderlay));
-			bool wantBiome = !baseNone && biomeMap != null && mType == mapType.Biome;
 
 			if (wantElev && (big_heightmap == null || big_heightmap.GetLength(0) != mapwidth || big_heightmap.GetLength(1) != mapheight))
 			{
-				big_heightmap = new float[mapwidth, mapheight];
+				// The body's SCANtextures may still hold a completed CPU-sampled grid at exactly this size
+				// (TrySeedRetainedHeight): start from it and sample only the cells still missing, instead of
+				// re-sampling the globe. A parked grid wins over both - this only runs when no right-sized
+				// cache is held already.
+				big_heightmap = TrySeedRetainedHeight() ?? new float[mapwidth, mapheight];
+			}
+		}
+
+		// The last rung of the source ladder for a geographic elevation pass: when this body's SCANtextures
+		// keeps a completed CPU-sampled grid at exactly this map's size - published by an earlier Altimetry or
+		// Slope pass (PublishRetainedHeight) - that grid stands in for a fresh zero cache, so prepRow PQS-
+		// samples only the cells still missing (new coverage since it was published) and the pass stages its
+		// rows in one frame instead of re-sampling the globe. Null when nothing is retained at this size, or
+		// for the prebuilt 1-degree grid pass, whose cells would otherwise mix two sources in one cache. The
+		// zero "unsampled" sentinel survives the copy, so a seeded cell is never re-sampled and a missing one
+		// always is - coverage growth since publication picks itself up per pixel, as ever.
+		private float[,] TrySeedRetainedHeight()
+		{
+			if (!profile.GeographicCache || heightGridPass || !pqs || body == null)
+			{
+				return null;
 			}
 
-			if (wantBiome)
+			SCANtextures t = SCANcontroller.controller.GetTextures(body);
+
+			if (!t.TryGetCpuElevation(mapwidth, mapheight, out float[,] grid))
 			{
-				if (biome_indexmap == null || biome_indexmap.GetLength(0) != mapwidth || biome_indexmap.GetLength(1) != mapheight)
+				SCANUtil.SCANlog("[{0}] {1}: no retained CPU elevation grid at {2}x{3} - not seeded", body.bodyName, mType, mapwidth, mapheight);
+				return null;
+			}
+
+			long sampled = 0;
+			for (int y = 0; y < mapheight; y++)
+			{
+				for (int x = 0; x < mapwidth; x++)
 				{
-					biome_indexmap = new float[mapwidth, mapheight];
-					biomeRowCached = new bool[mapheight];
-				}
-				else if (biomeRowCached == null || biomeRowCached.Length != mapheight)
-				{
-					biomeRowCached = new bool[mapheight];
+					if (grid[x, y] != 0f) { sampled++; }
 				}
 			}
+
+			SCANUtil.SCANlog("[{0}] {1} seeded its {2}x{3} elevation cache from the grid retained in SCANtextures ({4:N0} cells already sampled - no full PQS re-sample)",
+				body.bodyName, mType, mapwidth, mapheight, sampled);
+
+			return grid;
+		}
+
+		// Hand this pass's completed geographic elevation grid to the body's SCANtextures for later maps at
+		// the same size (TrySeedRetainedHeight). Once per pass - buildSlice reaches its stamp block on every
+		// frame after completion until the pass finishes, and a recolour sweep never gets here at all. Only
+		// the two modes whose whole job is elevation publish: Biome's underlay grid and the prebuilt 1-degree
+		// pass are derived or cheap to rebuild, and a planet overlay samples no PQS of its own account.
+		private void PublishRetainedHeight()
+		{
+			if (retainedGridPublished)
+			{
+				return;
+			}
+
+			retainedGridPublished = true;
+
+			if (!profile.GeographicCache || heightGridPass || !pqs || big_heightmap == null || body == null)
+			{
+				return;
+			}
+
+			if (mType != mapType.Altimetry && mType != mapType.Slope)
+			{
+				return;
+			}
+
+			SCANtextures t = SCANcontroller.controller.GetTextures(body);
+			t.PublishCpuElevation(big_heightmap, mapwidth, mapheight);
 		}
 
 		/// <summary>
@@ -877,7 +911,6 @@ namespace SCANsat.SCAN_Map
 		private SCANmapLegend mapLegend;
 		private int mapstep; // all refs are below
 		private bool pqs;
-		private Texture2D biomeMap;
 		private float customMin;
 		private float customMax;
 		private float customRange;
@@ -897,21 +930,16 @@ namespace SCANsat.SCAN_Map
 		private Color32[] coverageFlagsBuf;   // reused CPU buffer for coverageFlags (no per-frame alloc)
 		private bool coverageFlagsDirty = true;   // set each resetMap; rebuild the coverage texture once per pass, not per sweep row
 		private bool gpuRendered;      // the render target exists at the map's size and DisplayTexture hands it out
-			// GPU data textures for the non-Visual modes (all-modes port). Elevation/biome/resource
-			// upload from the CPU caches (big_heightmap / biome_indexmap / resourceCache); a 1-D palette
+			// GPU data textures for the non-Visual modes (all-modes port). Elevation/resource
+			// upload from the CPU caches (big_heightmap / resourceCache); a 1-D palette
 			// LUT baked from heightToColor colourizes altimetry (legend parity). Shader branches _MapMode.
 			private Texture2D elevationTex;
-			private Texture2D biomeIndexTex;
 			private Texture2D resourceTex;
 			private Texture2D paletteLUT;   // 1024x2: row 0 (v = 0.25) the colour ramp, row 1 (v = 0.75) the grey one for LoRes-only altimetry - one sampler slot for both
 			private Texture2D biomeLUT;         // biome mapColors
 			private int biomeLUTCount;          // how many entries it holds; also added to the shader _BiomeMapSize
 			private CacheKey biomeLUTKey;       // the body and biome count it was baked for
-			private float[,] biome_indexmap;
-			private bool[] biomeRowCached;   // biome_indexmap row y is fully sampled for the current body / size / projection
-			// Per-pass diagnostics, logged once when a GPU data pass completes.
 			private int passHeightSamples;
-			private int passBiomeSamples;
 			private int passBuildFrames;
 			private float passBuildStart = -1f;
 			private float passBuildMs;
@@ -933,11 +961,11 @@ namespace SCANsat.SCAN_Map
 			private UnityEngine.Rendering.AsyncGPUReadbackRequest heightRead;
 			// The harness turns it off to hold the GPU's heights against the CPU's
 			internal static bool GpuHeightsAllowed = true;
-			private readonly RowUploader elevationUpload = new RowUploader(), biomeUpload = new RowUploader();
+			private readonly RowUploader elevationUpload = new RowUploader();
 			private CacheKey resourceGridKey;   // the field resourceCache was sampled from
 			private CacheKey resourceTexKey;    // the grid resourceTex was uploaded from
 			private CacheKey paletteLUTKey;
-			private CacheKey dataTexKey;        // the pass config elevationTex / biomeIndexTex were fully sampled for
+			private CacheKey dataTexKey;        // the pass config elevationTex were fully sampled for
 			private int pendingDataKey;         // the key the build now in flight will stamp on dataTexKey when it finishes
 			// resourceConfigHash walks the body's biomes under BiomeLock and the composite runs every
 			// frame of the sweep, so the key is taken once a pass and both resource caches compare
@@ -987,7 +1015,6 @@ namespace SCANsat.SCAN_Map
 		public void setBody(CelestialBody b)
 		{
 			SCANcontroller.controller.unloadPQS(body, mSource);
-			SCANcontroller.controller.unloadOnDemandScaledSpace(body, mSource);
 
 			bool bodyChanged = body != b;
 			int outgoingBody = body != null ? body.flightGlobalsIndex : -1;   // `body` is reassigned below
@@ -998,13 +1025,8 @@ namespace SCANsat.SCAN_Map
 
 			if (bodyChanged)
 			{
-				SCANcontroller.controller.UnloadVisualMapTexture(body, mSource);
+				SCANcontroller.controller.UnloadMapTexture(body, mSource);
 				body = b;
-				SCANcontroller.controller.loadOnDemandScaledSpace(body, mSource);
-			}
-			else
-			{
-				SCANcontroller.controller.loadOnDemandScaledSpace(body, mSource);
 			}
 
 			// Visual textures are registered per body and loaded lazily at the needed mip; only for that mode.
@@ -1014,17 +1036,14 @@ namespace SCANsat.SCAN_Map
 
 			SCANcontroller.controller.loadPQS(body, mSource);
 			pqs = SCANUtil.isValidPQSTerrain(body);
-			biomeMap = SCANtextures.BiomeTextureFor(body);
 
-			// The height and biome-index caches are per body: terrain and biomes do not change at
+			// The height and resource caches are per body: terrain and resources do not change at
 			// runtime, and new coverage is picked up per pixel by the "unsampled" checks. So they
 			// survive same-body calls (the big map calls setBody on every open), and on a real body
-			// change the height grid is parked rather than zeroed - see swapParkedHeightmap. The biome
-			// index is not worth parking: one stock biome-map lookup per pixel to refill.
+			// change the height grid is parked rather than zeroed - see swapParkedHeightmap.
 			if (profile.GeographicCache && bodyChanged)
 			{
 				swapParkedHeightmap(outgoingBody, body.flightGlobalsIndex);
-				clearBiomeRowCache();
 			}
 
 			if (SCANconfigLoader.GlobalResource)
@@ -1037,7 +1056,7 @@ namespace SCANsat.SCAN_Map
 		}
 
 		/// <summary>
-		/// Visual mode's texture sources are per-body (SCANcontroller.mapTextureHandler): the
+		/// Visual mode's texture sources are per-body (the controller's TextureAtlas of SCANtextures handlers): the
 		/// SCANSAT_BODY_TEXTURES paths and the GPU textures loaded from them. Claim the body for this
 		/// map source the first time this map shows Visual, and hold that claim while the map stays on
 		/// the body - a mode toggle does NOT release it. Releasing on every non-Visual mode meant
@@ -1154,12 +1173,12 @@ namespace SCANsat.SCAN_Map
 
 			noiseSeed = UnityEngine.Random.value;
 			passHeightSamples = 0;
-			passBiomeSamples = 0;
 			passBuildFrames = 0;
 			passBuildStart = -1f;
 			passBuildMs = 0f;
 			diagStaleCleared = false;   // TEMP heightmap diagnostics
 			diagPreviewShown = false;
+			retainedGridPublished = false;   // a new pass may publish its completed grid again (PublishRetainedHeight)
 			passSlowestBuildMs = passSlowestCompositeMs = 0;
 			resourceConfigKey = 0;       // new pass: take the resource key again (the field may have changed under us)
 			coverageFlagsDirty = true;   // new pass: refresh the GPU coverage stencil once from live coverage
@@ -1325,7 +1344,7 @@ namespace SCANsat.SCAN_Map
 				// The data modes need a size: geographic for the big map (setWidth), pixel space for a
 				// window map (setSize). ensureModeCaches allocates the mode's own cache in resetMap, so an
 				// array is not the test here - a lazily sized map would fail it and fall through to "no
-				// renderer", a blank window. A body without PQS or without a biome map still renders on the
+				// renderer", a blank window. A body without PQS map still renders on the
 				// GPU: the shader draws the CPU renderers' black-white static there (_NoData).
 				case mapType.Altimetry:
 				case mapType.Slope:
@@ -1396,16 +1415,20 @@ namespace SCANsat.SCAN_Map
 			// displayOnly planning at the best level the slots hold; tiles still landing stand in at the whole-body
 			// level and hold the pass open like Visual's do. The readback itself is untouched - it still fills the
 			// height cache for the palette range, the legend, Slope and Biome's underlay. Every other mode leaves
-			// _HeightMirage at 0 and reads _ElevationTex as before.
+			// leaves the shader's _UseMirage flag at 0 and reads _ElevationTex as before.
 			bool heightLoading = false;
 			bool heightMirage = mType == mapType.Altimetry && SCANmirage.IsMirageBody(body) && !profile.GeographicCache
 				&& SCANmirageAtlas.BindHeights(compositeMaterial, body, mirageSampleLevel(), mirageWindowFor(), out heightLoading, true);
-			compositeMaterial.SetFloat("_HeightMirage", heightMirage ? 1f : 0f);
+
+			// One flag for the shader's single Mirage source: Visual draws its colour from the atlases and
+			// Altimetry its heights through mirageHeight, and the two modes are exclusive per composite, so
+			// "bound a Mirage atlas" is all the shader needs to know (see _UseMirage).
+			compositeMaterial.SetFloat("_UseMirage", mirage || heightMirage ? 1f : 0f);
 
 			lastCompositeMirageLoading = mirageLoading || heightLoading;   // refreshView holds the pass open while tiles stream in for a moved view
 			if (!mirage && mType == mapType.Visual)
 			{
-				SCANcontroller.controller.getVisualSource(body, visualTargetWidth(), out colorTex, out normalTex, out normalYChannel, out gasRamp, out _);
+				SCANcontroller.controller.getVisualSource(body, visualTargetWidth(), out colorTex, out normalTex, out normalYChannel, out gasRamp);
 			}
 
 			updateCoverageFlags();
@@ -1433,7 +1456,7 @@ namespace SCANsat.SCAN_Map
 			compositeMaterial.SetFloat("_SunLatCenter", (float)sunLatCenter);
 			compositeMaterial.SetFloat("_Gamma", (float)gamma);
 
-			// Data-texture addressing, one rule for the three data textures (elevation, biome index,
+			// Data-texture addressing, one rule for the two data textures (elevation,
 			// resource - the shader's dataUVAt), and the classic-renderer details the shader reproduces. A
 			// source with GeographicCache (the big map, the planet overlay) caches them over the globe, so
 			// the shader reads them through the unprojected lon/lat and a projection change or a
@@ -1443,7 +1466,6 @@ namespace SCANsat.SCAN_Map
 			compositeMaterial.SetFloat("_RowMin", startLine);
 			compositeMaterial.SetFloat("_RowMax", stopLine);
 			compositeMaterial.SetFloat("_Grid", profile.GridDots ? 1f : 0f);
-			compositeMaterial.SetFloat("_SensorMask", (short)sensorMask);   // 0 for every source but the small map
 			compositeMaterial.SetFloat("_HasSource", colorTex != null || mirage ? 1f : 0f);
 			compositeMaterial.SetFloat("_NoData", gpuNoData() ? 1f : 0f);
 			compositeMaterial.SetFloat("_NoiseSeed", noiseSeed);
@@ -1529,8 +1551,7 @@ namespace SCANsat.SCAN_Map
 			shaded = lights = loading = false;
 			bool bound = mType == mapType.Visual
 				&& SCANmirageAtlas.BindVisual(compositeMaterial, body, targetWidth, mirageWindowFor(), wait, out shaded, out lights, out loading);
-			compositeMaterial.SetFloat("_MirageColor", bound ? 1f : 0f);
-			return bound;
+			return bound;   // composite() folds this into the shader's single _UseMirage flag
 		}
 
 		// The harness turns them off to hold a map with them against one without
@@ -1815,7 +1836,7 @@ namespace SCANsat.SCAN_Map
 			int normalYChannel = 0;
 			bool mirageShaded = false, mirageLights = false;
 			if (!bindMirage(sourceWidth, true, out mirageShaded, out mirageLights, out _)
-				&& !SCANcontroller.controller.getVisualSource(body, sourceWidth, out colorTex, out normalTex, out normalYChannel, out gasRamp, out _))
+				&& !SCANcontroller.controller.getVisualSource(body, sourceWidth, out colorTex, out normalTex, out normalYChannel, out gasRamp))
 			{
 				return null;
 			}
@@ -1864,28 +1885,62 @@ namespace SCANsat.SCAN_Map
 			applyMapToMaterial(mat, "_HeightMap", underfill ? memoryMappedHeight() : null, 0);
 		}
 
-		// The Height map itself, or null when this body declares no usable height file (no handler, no cfg node,
-		// or the slot rejected its mapping). Cheap once loaded: loadMip early-outs while the level it holds still
-		// covers visualTargetWidth.
+		// The Height map itself, or - when this body declares no usable height file (no handler, no cfg node, or
+		// the slot rejected its mapping) - the CPU-sampled PQS elevation map that stands in for one (pqsSampledHeight).
+		// Cheap once loaded: LoadMip early-outs while the level it holds still covers visualTargetWidth.
 		private Texture memoryMappedHeight()
 		{
-			SCANtextures t = SCANcontroller.controller != null ? SCANcontroller.controller.GetSCANtextures(body) : null;
+			SCANtextures t = SCANcontroller.controller != null ? SCANcontroller.controller.GetTextures(body) : null;
 
-			if (t == null || !t.HasConfig)
+			if (t == null)
 			{
-				return null;
+				return null;   // no map has claimed this body: nothing to underfill from, as ever
 			}
 
 			t.EnsureHeightLoaded(visualTargetWidth());
-			return t.HeightTexture;
+
+			if (t.HeightTexture != null)
+			{
+				return t.HeightTexture;
+			}
+
+			return pqsSampledHeight(t);
+		}
+
+		// No memory-mapped Height file for this body: the handler's CPU-sampled PQS elevation map (SCANtextures'
+		// R16 build) is the same shape and encoding - normalised 0..1 over one terrain span, heightCoords layout -
+		// so it drops into _HeightMap wherever a shipped Height DDS would. The samples cost real time on a globe,
+		// so the request only queues the build (sized off visualTargetWidth's mip rule, capped by MaxTextureSize)
+		// and SCANcontroller.pumpPqsElevation feeds it across frames under the shared build budget; until one has
+		// finished this returns null and the map runs on its own sampled rows alone, exactly as a body with no
+		// Height file did before. The span passed is setModeUniforms' own decode rule for this map, so texels land
+		// in metres; a window whose range changes after a build finished queues a replacement at the new span.
+		private Texture pqsSampledHeight(SCANtextures t)
+		{
+			if (!pqs || data == null)
+			{
+				return t.PqsElevationTexture;   // nothing to sample (gas giant, no data yet): serve whatever finished before, if anything
+			}
+
+			float min, range;
+
+			if (useCustomRange) { min = customMin; range = customRange; }
+			else { SCANterrainConfig tc = SCANUtil.getTerrainConfig(data); min = tc.MinTerrain; range = tc.MaxTerrain - tc.MinTerrain; }
+
+			if (range <= 0f) { range = 1f; }
+
+			t.RequestPqsElevation(visualTargetWidth(), min, range);
+			return t.PqsElevationTexture;
 		}
 
 		private void applyBiomeToMaterial(Material mat)
 		{
 			// Get biomes from Kopernicus's biome map texture
+			SCANtextures t = SCANcontroller.controller.GetTextures(body);
+			t.EnsureBiomeLoaded();
 			buildBiomeLUT();
 			mat.SetTexture("_BiomeLUT", biomeLUT);
-			applyMapToMaterial(mat, "_BiomeMap", biomeMap, biomeMap != null ? biomeLUTCount : 1);
+			applyMapToMaterial(mat, "_BiomeMap", t.BiomeTexture, t.BiomeTexture != null ? biomeLUTCount : 1);
 
 			// Per-source toggles: the owning window's own settings block (see SCANmapProfile.BiomeToggles).
 			profile.BiomeToggles(out bool border, out float biomeTransparency);
@@ -2386,7 +2441,6 @@ namespace SCANsat.SCAN_Map
 		// 1-D LUT of the body's stock biome mapColors, indexed by the biome fraction. Cached per body.
 		private void buildBiomeLUT()
 		{
-			if (body.BiomeMap == null) { return; }
 			int n = body.BiomeMap.Attributes.Length;
 			// The body index rather than the body itself: these maps are static and outlive a scene, so
 			// holding the CelestialBody here kept the last browsed body's object alive for the session.
@@ -2541,15 +2595,7 @@ namespace SCANsat.SCAN_Map
 			}
 		}
 
-		private void clearBiomeRowCache()
-		{
-			if (biomeRowCached != null)
-			{
-				Array.Clear(biomeRowCached, 0, biomeRowCached.Length);
-			}
-		}
-
-		// A window map's elevation and biome caches (no GeographicCache) are in pixel space, valid for
+		// A window map's elevation caches (no GeographicCache) are in pixel space, valid for
 		// one window: body, size, projection, centre and zoom. Any of those changing drops them.
 		private void clearWindowCaches()
 		{
@@ -2557,7 +2603,6 @@ namespace SCANsat.SCAN_Map
 			{
 				Array.Clear(big_heightmap, 0, big_heightmap.Length);
 			}
-			clearBiomeRowCache();
 			dataTexKey.Invalidate();
 			// The GPU texture holds the dropped window's samples; a composite before rows re-stage would read them as if they were accurate at these offsets (elevAt takes any non-zero for one). Flagged so setModeUniforms can zero it once and let _HeightMap stand in - see clearElevationTexForView.
 			elevationTexStale = true;
@@ -2698,10 +2743,9 @@ namespace SCANsat.SCAN_Map
 		// The biomes this map shows, in the body's order: those of its biome-scanned pixels, read from the
 		// biome index cache once rows are built (the zoom and big maps' legends list them). The cache holds
 		// every pixel's biome, scanned or not - the shader masks the unscanned - so coverage is tested here.
-		// Null until any row is cached.
 		internal List<CBAttributeMapSO.MapAttribute> BiomesInView()
 		{
-			if (body == null || body.BiomeMap == null || biome_indexmap == null || biomeRowCached == null || data == null)
+			if (body == null || data == null)
 			{
 				return null;
 			}
@@ -2709,12 +2753,6 @@ namespace SCANsat.SCAN_Map
 			CBAttributeMapSO.MapAttribute[] atts = body.BiomeMap.Attributes;
 			CBAttributeMapSO.MapAttribute[] pal = SCANUtil.GetOrBuildPalette(body);
 			bool[] seen = new bool[atts.Length];
-			int width = biome_indexmap.GetLength(0), height = biome_indexmap.GetLength(1);
-
-			if (Array.IndexOf(biomeRowCached, true) < 0)
-			{
-				return null;
-			}
 
 			// Biome coverage per 1-degree cell, read once (SCANUtil.isCovered per pixel, through its delegates, took
 			// 12-21 ms on a big map): the test per pixel is then an array read, with isCovered's cell indexing
@@ -2736,18 +2774,14 @@ namespace SCANsat.SCAN_Map
 			bool everywhere = coveredCells == covered.Length;
 			int found = 0;
 
-			for (int y = 0; y < height && y < biomeRowCached.Length && coveredCells > 0 && found < atts.Length; y++)
+			Texture2D biomeMap = SCANcontroller.controller.GetTextures(body).BiomeTexture as Texture2D;
+			for (int y = 0; y < biomeMap.height && coveredCells > 0 && found < atts.Length; y++)
 			{
-				if (!biomeRowCached[y])
-				{
-					continue;
-				}
+				double rawLat = (y * 1.0f / biomeMap.height) - 90f + lat_offset;   // a geographic cache's grid, as prepRow samples it
 
-				double rawLat = (y * 1.0f / mapscale) - 90f + lat_offset;   // a geographic cache's grid, as prepRow samples it
-
-				for (int x = 0; x < width; x++)
+				for (int x = 0; x < biomeMap.width; x++)
 				{
-					int idx = Mathf.RoundToInt(biome_indexmap[x, y] * atts.Length);
+					int idx = Mathf.RoundToInt(biomeMap.GetPixel(x, y).r * 255);
 
 					if (idx < 0 || idx >= atts.Length || seen[idx])
 					{
@@ -2759,7 +2793,7 @@ namespace SCANsat.SCAN_Map
 						double lon, lat = rawLat;
 						if (profile.GeographicCache)
 						{
-							lon = (x * 1.0f / mapscale) - 180f + lon_offset;
+							lon = (x * 1.0f / biomeMap.width) - 180f + lon_offset;
 						}
 						else if (!pixelLonLat(x, y, out lon, out lat))
 						{
@@ -2829,11 +2863,7 @@ namespace SCANsat.SCAN_Map
 		// map for Biome. The shader does the same (_NoData); there is nothing to build for them.
 		private bool gpuNoData()
 		{
-			if (mType == mapType.Biome)
-			{
-				return biomeMap == null;
-			}
-			return (mType == mapType.Altimetry || mType == mapType.Slope) && !pqs;
+			return (mType == mapType.Altimetry || mType == mapType.Slope) && !pqs || (mType == mapType.Biome && SCANcontroller.controller.GetTextures(body).BiomeTexture == null);
 		}
 
 		// One CPU budget per frame shared by every map that is building (the big map, the zoom map and
@@ -2861,8 +2891,8 @@ namespace SCANsat.SCAN_Map
 			budgetUsedTicks += ticks;
 		}
 
-		// The CPU sampling for one map row: elevation into big_heightmap where the cache has none, and in
-		// Biome mode the biome index into biomeIndex. buildSlice stages the results into the data
+		// The CPU sampling for one map row: elevation into big_heightmap where the cache has none.
+		// buildSlice stages the results into the data
 		// textures; the shader does all the colourising, and reads its own neighbouring texels for the
 		// slope and the biome borders, so no row needs another row sampled first. Returns false when the
 		// budget ran out part-way: the row goes on from rowCol next frame.
@@ -2874,19 +2904,15 @@ namespace SCANsat.SCAN_Map
 				return true;
 			}
 
-			// Biome rows are cached in biome_indexmap (per body and size, and per window for a pixel-space
-			// map, like the height cache): a row already sampled skips the per-pixel biome lookups entirely.
-			bool wantBiome = mType == mapType.Biome && biomeMap != null && biomeRowCached != null && row < biomeRowCached.Length && !biomeRowCached[row];
 			// The planet overlay's elevation comes only from the body's prebuilt height grid (the terrain
 			// overlay never samples PQS on its own account).
 			// Biome with a memory-mapped Height map underfills from it alone (the shader's biome branch reads
 			// _HeightMap, never the elevation cache), so there is nothing to sample here: no PQS pass for this
 			// mode at all, and a pan or zoom never stalls on rows that have not been sampled yet.
-			bool wantElev = mType != mapType.Visual && (mType != mapType.Biome || profile.BiomeUnderlay)
-				&& (!profile.PlanetUV || heightGridPass) && pqs && big_heightmap != null
-				&& !(mType == mapType.Biome && memoryMappedHeight() != null);
+			bool wantElev = mType != mapType.Visual && (mType == mapType.Biome && profile.BiomeUnderlay && memoryMappedHeight() == null)
+				&& (!profile.PlanetUV || heightGridPass) && pqs && big_heightmap != null;
 
-			if (!wantBiome && !wantElev)
+			if (!wantElev)
 			{
 				return true;
 			}
@@ -2937,27 +2963,6 @@ namespace SCANsat.SCAN_Map
 						}
 					}
 				}
-
-				if (!wantBiome)
-				{
-					continue;
-				}
-
-				// The biome cache has the elevation cache's layout: the globe's own grid for a geographic
-				// cache (the raw coords are the sample coords, as for elevation above), else this pixel's
-				// unprojected coordinate, where the shader reads it by pixel uv.
-				double lat = rawLat, lon = rawLon;
-
-				if (!profile.GeographicCache && !pixelLonLat(i, row, out lon, out lat))
-				{
-					biomeIndex[i] = 0;
-					continue;
-				}
-
-				// One biome lookup per pixel: the shader colourises from _BiomeLUT[biomeIndex] (stock
-				// colours or the low/high gradient) and finds the borders in the index texture itself.
-				passBiomeSamples++;
-				biomeIndex[i] = SCANUtil.getBiomeIndexFraction(body, lon, lat);
 			}
 
 			rowCol = 0;
@@ -2969,7 +2974,7 @@ namespace SCANsat.SCAN_Map
 		private bool wantsGpuHeights()
 		{
 			bool wantElev = mType == mapType.Altimetry || mType == mapType.Slope || (mType == mapType.Biome && profile.BiomeUnderlay);
-			if (!GpuHeightsAllowed || (!wantElev && biomeMap == null) || !pqs || big_heightmap == null || heightGridPass || profile.PlanetUV
+			if (!GpuHeightsAllowed || !wantElev || !pqs || big_heightmap == null || heightGridPass || profile.PlanetUV
 				|| !SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBFloat))
 			{
 				return false;
@@ -3312,11 +3317,6 @@ namespace SCANsat.SCAN_Map
 			long start = System.Diagnostics.Stopwatch.GetTimestamp();
 			long budget = Math.Max(claimBuildBudget(), (long)(MinSliceMs * System.Diagnostics.Stopwatch.Frequency / 1000.0));
 
-			if (biomeRowCached == null || biomeRowCached.Length != mapheight)
-			{
-				biomeRowCached = new bool[mapheight];
-			}
-
 			if (passBuildStart < 0f)
 			{
 				passBuildStart = Time.realtimeSinceStartup;
@@ -3375,24 +3375,9 @@ namespace SCANsat.SCAN_Map
 					break;
 				}
 
-				// Biome: biomeIndex is this row's fresh lookup, or biome_indexmap already holds it.
-				if (mType == mapType.Biome && biome_indexmap != null)
-				{
-					if (!biomeRowCached[mapstep])
-					{
-						for (int bi = 0; bi < mapwidth; bi++)
-						{
-							biome_indexmap[bi, mapstep] = (float)biomeIndex[bi];
-						}
-						biomeRowCached[mapstep] = true;
-					}
-					ensureDataTex(ref biomeIndexTex, true);
-					biomeUpload.Stage(biomeIndexTex, biome_indexmap, mapstep, mapwidth);
-				}
 				// Only a mode that samples elevation gets an elevation texture. A Biome map with no
 				// underlay (the small map, the biome planet overlay) staged a full row of zeros per row
 				// into an RFloat texture the shader never reads (_HasElevation 0) - 2 MB and a full
-				// Apply per build frame for the 1024x512 biome overlay.
 				if (big_heightmap != null)
 				{
 					ensureDataTex(ref elevationTex);
@@ -3411,7 +3396,6 @@ namespace SCANsat.SCAN_Map
 			}
 
 			elevationUpload.Flush();
-			biomeUpload.Flush();
 
 			reportBuildBudgetUsed(System.Diagnostics.Stopwatch.GetTimestamp() - start);
 
@@ -3419,6 +3403,7 @@ namespace SCANsat.SCAN_Map
 			{
 				dataTexKey.Stamp(pendingDataKey);   // fully sampled, for the coverage this build started from (see resetMap)
 				passBuildMs = (Time.realtimeSinceStartup - passBuildStart) * 1000f;
+				PublishRetainedHeight();   // hand the completed geographic grid to SCANtextures for later maps at this size
 			}
 
 			return true;
@@ -3501,8 +3486,8 @@ namespace SCANsat.SCAN_Map
 			}
 			else if (passBuildStart >= 0f)
 			{
-				SCANUtil.SCANlog("[{0}] {1} GPU pass {2}x{3}: build {4} frames / {5:F0} ms ({6} height samples{11}, {7} biome lookups), pass total {8:F2} s, longest build {9:F1} ms, longest composite {10:F1} ms",
-					body.bodyName, mType, mapwidth, mapheight, passBuildFrames, passBuildMs, passHeightSamples, passBiomeSamples, Time.realtimeSinceStartup - passBuildStart,
+				SCANUtil.SCANlog("[{0}] {1} GPU pass {2}x{3}: build {4} frames / {5:F0} ms ({6} height samples{11}), pass total {7:F2} s, longest build {8:F1} ms, longest composite {9:F1} ms",
+					body.bodyName, mType, mapwidth, mapheight, passBuildFrames, passBuildMs, passHeightSamples, Time.realtimeSinceStartup - passBuildStart,
 					passSlowestBuildMs, passSlowestCompositeMs, gpuHeights == GpuHeights.Done ? " from the GPU" : "");
 				passBuildStart = -1f;   // one line per pass
 			}

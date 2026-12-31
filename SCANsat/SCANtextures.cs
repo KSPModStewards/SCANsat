@@ -41,28 +41,76 @@ namespace SCANsat
 		Total
 	}
 
+	/// <summary>
+	/// The session's table of per-body texture handlers: one SCANtextures per CelestialBody that any map has
+	/// claimed, created on first ask and released together with the scene (SCANcontroller.OnDestroy). Handlers
+	/// outlive the claim that made them - a body's memory maps, retained elevation grid and CPU-sampled PQS
+	/// elevation stay put while another map may still be reading them - so loading is per context through the
+	/// handler's Ensure*Loaded methods, and unloading comes in two flavours: ReleaseVisual when a Visual claim
+	/// goes away but the body stays registered, and ReleaseAll for the whole session.
+	/// </summary>
 	public class TextureAtlas
 	{
-		public static string gameData = Directory.GetParent(KSPUtil.ApplicationRootPath).FullName.Replace("\\", "/") + "/GameData/";
+		private readonly Dictionary<CelestialBody, SCANtextures> bodyTextures = new Dictionary<CelestialBody, SCANtextures>();
 
-		private Dictionary<CelestialBody, SCANtextures> bodyTextures = new Dictionary<CelestialBody, SCANtextures>();
-
-		public TextureAtlas()
+		/// <summary>This body's handler, or null when no map has claimed it yet.</summary>
+		public SCANtextures Get(CelestialBody b)
 		{
-			foreach (CelestialBody body in FlightGlobals.Bodies)
+			if (b == null)
 			{
-				ConfigNode bodyNode = null;
-				foreach (ConfigNode node in GameDatabase.Instance.GetConfigNodes("SCANSAT_BODY_TEXTURES"))
-				{
-					if (node.GetValue("name") == body.name)
-					{
-						bodyNode = node;
-						SCANUtil.SCANlog($"[{body.name}] SCANSAT_BODY_TEXTURES config detected.");
-						break;
-					}
-				}
-				bodyTextures.Add(body, new SCANtextures(body, bodyNode, gameData));
+				return null;
 			}
+			EnsureLoaded(b);
+			return bodyTextures.GetValueOrDefault(b);
+		}
+
+		/// <summary>This body's handler, created on first ask: its SCANSAT_BODY_TEXTURES node (if any) is looked
+		/// up inside the constructor. Never null for a non-null body.</summary>
+		public void EnsureLoaded(CelestialBody b)
+		{
+			if (b == null)
+			{
+				return;
+			}
+
+			if (!bodyTextures.ContainsKey(b))
+			{
+				bodyTextures.Add(b, new SCANtextures(b));
+			}
+		}
+
+		/// <summary>Every handler this session has created, for the per-frame pumps (SCANcontroller.pumpPqsElevation).</summary>
+		public IEnumerable<SCANtextures> Handlers
+		{
+			get { return bodyTextures.Values; }
+		}
+
+		/// <summary>Release all stored textures, but keep config in condition to reinitialize.</summary>
+		public void ReleaseAll()
+		{
+			foreach (SCANtextures t in bodyTextures.Values)
+			{
+				t.ReleaseAll();
+			}
+		}
+
+		public void Destroy(CelestialBody b)
+		{
+			if (bodyTextures.ContainsKey(b))
+			{
+				bodyTextures[b].Destroy();
+				bodyTextures.Remove(b);
+			}
+		}
+
+		public void DestroyAll()
+		{
+			foreach (SCANtextures t in bodyTextures.Values)
+			{
+				t.Destroy();
+			}
+
+			bodyTextures.Clear();
 		}
 	}
 
@@ -73,6 +121,9 @@ namespace SCANsat
 	public class SCANtextures
 	{
 		public CelestialBody body;
+
+		/* Resolved absolute paths from a SCANSAT_BODY_TEXTURES node are relative to GameData. */
+		public static string gameData = Directory.GetParent(KSPUtil.ApplicationRootPath).FullName.Replace("\\", "/") + "/GameData/";
 
 		// The memory maps themselves. A CPUTextureHandle owns its mapping (and the CPUTexture2D that
 		// points into it) until disposed exactly once - GetTexture does not acquire a second reference -
@@ -299,22 +350,44 @@ namespace SCANsat
 			return (long)w * h * bpp;
 		}
 
-		public SCANtextures(CelestialBody b, ConfigNode node, string gameDataFolder)
+		/// <summary>The handler TextureAtlas.Ensure creates: this body's own SCANSAT_BODY_TEXTURES node, if the install declares one.</summary>
+		public SCANtextures(CelestialBody b) : this(b, FindBodyNode(b)) {}
+
+		private static ConfigNode FindBodyNode(CelestialBody b)
+		{
+			if (b == null || GameDatabase.Instance == null)
+			{
+				return null;
+			}
+
+			foreach (ConfigNode node in GameDatabase.Instance.GetConfigNodes("SCANSAT_BODY_TEXTURES"))
+			{
+				if (node.GetValue("name") == b.name)
+				{
+					SCANUtil.SCANlog($"[{b.name}] SCANSAT_BODY_TEXTURES config detected.");
+					return node;
+				}
+			}
+
+			return null;
+		}
+
+		public SCANtextures(CelestialBody b, ConfigNode node)
 		{
 			body = b;
 
 			// Allow cfg definitions for custom planet packs: all paths relative to GameData.
-			if (node != null) {
-				if (node.GetValue("name") != b.name)
-				{
-					throw new FormatException($"Cannot assign {node.GetValue("name")} to CelestialBody {b.name}");
-				}
-				MapTextures(node, gameDataFolder);
+			node = (node == null) ? FindBodyNode(b) : node;
+
+			if (node.GetValue("name") != b.name)
+			{
+				throw new FormatException($"Cannot assign {node.GetValue("name")} to CelestialBody {b.name}");
 			}
+			MapTextures(node);
 		}
 
 		/* Resolve texture paths */
-		private bool resolve(TextureType textype, string gameDataFolder, string cfgPath)
+		private bool resolve(TextureType textype, string cfgPath)
 		{
 			if (string.IsNullOrEmpty(cfgPath))
 			{
@@ -322,7 +395,7 @@ namespace SCANsat
 			}
 
 			cfgPath = cfgPath.Replace("\\", "/");
-			string path = gameDataFolder + cfgPath;
+			string path = gameData + cfgPath;
 			if (!File.Exists(path))
 			{
 				SCANUtil.SCANlog($"[WARNING] SCANSAT_BODY_TEXTURES path \"GameData/{cfgPath}\" does not exist.");
@@ -356,14 +429,14 @@ namespace SCANsat
 			}
 		}
 
-		private void MapTextures(ConfigNode node, string gameDataFolder)
+		private void MapTextures(ConfigNode node)
 		{
 			string addedMaps = "";
-			if (resolve(TextureType.Color, gameDataFolder, node.GetValue("colorMap"))) { addedMaps += "Color, "; }
-			if (resolve(TextureType.Height, gameDataFolder, node.GetValue("heightMap"))) { addedMaps += "Height, "; }
-			if (resolve(TextureType.Normal, gameDataFolder, node.GetValue("normalMap"))) { addedMaps += "Normal, "; }
-			if (resolve(TextureType.Emissive, gameDataFolder, node.GetValue("emissiveMap"))) { addedMaps += "Emissive, "; }
-			if (resolve(TextureType.CloudPattern, gameDataFolder, node.GetValue("cloudPatternMap"))) { addedMaps += "Cloud Pattern, "; }
+			if (resolve(TextureType.Color, node.GetValue("colorMap"))) { addedMaps += "Color, "; }
+			if (resolve(TextureType.Height, node.GetValue("heightMap"))) { addedMaps += "Height, "; }
+			if (resolve(TextureType.Normal, node.GetValue("normalMap"))) { addedMaps += "Normal, "; }
+			if (resolve(TextureType.Emissive, node.GetValue("emissiveMap"))) { addedMaps += "Emissive, "; }
+			if (resolve(TextureType.CloudPattern, node.GetValue("cloudPatternMap"))) { addedMaps += "Cloud Pattern, "; }
 			// Biome maps are always built from the Kopernicus R8 texture in ScaledSpace. No cfg path.
 
 			SCANUtil.SCANlog($"[{body.name}] Memory Mapped textures: {(addedMaps.Length > 0 ? addedMaps.TrimEnd(',', ' ') : "none")}");
@@ -664,14 +737,11 @@ namespace SCANsat
 			UnityEngine.Object.Destroy(t);
 		}
 
-		public void ReleaseAll()
+		public void Destroy()
 		{
+			ReleaseAll();
 			for (int i = 0; i < (int)TextureType.Total; i++)
 			{
-				destroyTexture(scaledTextures[i]);
-				scaledTextures[i] = null;
-				scaledTextureMipLevels[i] = -1;
-
 				// Disposing the handle releases the memory map - and with it the CPUTexture2D that pointed
 				// into it. Any GPU texture already copied out of a mapping is independent of it and stays valid.
 				if (textureHandles[i] != null)
@@ -682,8 +752,33 @@ namespace SCANsat
 
 				memoryMappedTextures[i] = null;
 			}
+		}
+
+		public void ReleaseAll()
+		{
+			for (int i = 0; i < (int)TextureType.Total; i++)
+			{
+				destroyTexture(scaledTextures[i]);
+				scaledTextures[i] = null;
+				scaledTextureMipLevels[i] = -1;
+			}
 
 			retainedHeightGrid = null;   // the grid goes with the handler that published it (see PublishCpuElevation)
+
+			// The CPU-sampled PQS elevation map and any build in flight go with the session too. Its PQS claim,
+			// if a build was mid-flight, is dropped here rather than released: SCANcontroller.OnDestroy unloads
+			// every data-body PQS afterwards anyway (the same catch-all generateHeightMap's builds rely on).
+			if (pqsElevationTexture != null)
+			{
+				destroyTexture(pqsElevationTexture);
+				pqsElevationTexture = null;
+			}
+
+			pqsElevationSamples = null;
+			pqsBuilding = pqsFailed = false;
+			pqsWidth = pqsHeight = pqsRow = pqsCol = 0;
+			haveWidth = 0;
+			haveMin = haveRange = 0f;
 
 			failedTextures.Clear();
 		}
@@ -709,6 +804,23 @@ namespace SCANsat
 			destroyTexture(scaledTextures[i]);
 			scaledTextures[i] = null;
 			scaledTextureMipLevels[i] = -1;
+
+			retainedHeightGrid = null;   // the grid goes with the handler that published it (see PublishCpuElevation)
+
+			// The CPU-sampled PQS elevation map and any build in flight go with the session too. Its PQS claim,
+			// if a build was mid-flight, is dropped here rather than released: SCANcontroller.OnDestroy unloads
+			// every data-body PQS afterwards anyway (the same catch-all generateHeightMap's builds rely on).
+			if (pqsElevationTexture != null)
+			{
+				destroyTexture(pqsElevationTexture);
+				pqsElevationTexture = null;
+			}
+
+			pqsElevationSamples = null;
+			pqsBuilding = pqsFailed = false;
+			pqsWidth = pqsHeight = pqsRow = pqsCol = 0;
+			haveWidth = 0;
+			haveMin = haveRange = 0f;
 		}
 
 		public void ReleaseBiome()
@@ -748,13 +860,232 @@ namespace SCANsat
 			return grid != null && grid.GetLength(0) == width && grid.GetLength(1) == height;
 		}
 
-		/* ---- Biome maps ------------------------------------------------------------------
+		/* ---- CPU-sampled PQS elevation (R16) ------------------------------------------------
 		 *
-		 * Not files and not per-body Visual sources: the Kopernicus BiomeMap a data map's biome/height passes
-		 * samples, built once for this body on first ask. EnsureBiomeTexture caches it in this handler and - because
-		 * handlers are released while another map may still be showing the body - in the session table above, which
-		 * ReleaseBiomeTextures frees with the scene (SCANcontroller calls it on teardown).
+		 * A body with no SCANSAT_BODY_TEXTURES heightMap still gets an underfill source shaped exactly like a
+		 * memory-mapped Height DDS would resolve to: an R16 equirect map, row 0 at the south pole and column 0
+		 * at 90 E with longitude decreasing westward (the KSP planet-pack layout SCANVisualComposite's
+		 * heightCoords reads), every texel normalised 0..1 over one terrain span so the shader decodes it
+		 * through _TerrainMin / _TerrainRange exactly as it does a shipped Height file. The samples come from
+		 * the body's PQS - the same GetSurfaceHeight call SCANUtil.getElevation makes, minus its per-sample
+		 * rounding - so this is accurate terrain, not the approximated DDS: it just costs sampling time.
+		 *
+		 * That cost is why the build is queued rather than done on ask: RequestPqsElevation picks the size and
+		 * claims PQS, then SCANcontroller.pumpPqsElevation feeds rows to PumpPqsElevation a frame-slice at a
+		 * time under the same shared CPU budget the map builds use (SCANmap.claimBuildBudget), so a globe of
+		 * samples spreads over as many frames as it needs and no single frame stalls on it. The cursor is per
+		 * row AND column, so even one very wide row never makes a long frame. A completed map keeps serving
+		 * while a larger one builds (the mip rule's grow-only semantics); the old texture dies at completion.
 		 */
+
+		private Texture2D pqsElevationTexture;   // the held build: newest COMPLETED map, or null before the first finishes
+		private ushort[] pqsElevationSamples;    // staging buffer for the build in flight - row 0 = south pole (v = 0), as Unity's raw data lays out
+		private int pqsWidth, pqsHeight;         // size of the build in flight
+		private int pqsRow, pqsCol;              // its cursor: the next texel to sample
+		private float pqsMin, pqsRange;          // the span the build in flight encodes over (metres)
+		private bool pqsBuilding, pqsFailed;     // failed: no PQS or no R16 support - never ask again this session
+		private float pqsRequestedAt;            // when the build in flight was requested, for its completion log
+
+		// What the held texture is: its width and encoded span, valid while pqsElevationTexture != null. A request
+		// at the same size and span (the common case - one body, one terrain config) is a no-op; anything finer or
+		// differently scaled queues a rebuild that replaces it on completion.
+		private int haveWidth;
+		private float haveMin, haveRange;
+
+		/// <summary>The completed CPU-sampled PQS elevation map, or null while none has finished (or the body cannot have one).</summary>
+		public Texture2D PqsElevationTexture
+		{
+			get { return pqsElevationTexture; }
+		}
+
+		/// <summary>A build is queued and waiting on SCANcontroller.pumpPqsElevation.</summary>
+		public bool PqsElevationPending
+		{
+			get { return pqsBuilding; }
+		}
+
+		/// <summary>Queue this body's PQS elevation map at the size a memory-mapped Height file would load for
+		/// targetWidth pixels across 360 degrees - two texels per map pixel, MipForWidth's rule - capped by the
+		/// device's MaxTextureSize, equirect 2:1. Idempotent: a no-op while one is building, once failed for good,
+		/// or when the held map already covers this size at this span. terrainMin/terrainRange are the metres the
+		/// texels normalise over - pass the same span the consumer will decode with (_TerrainMin / _TerrainRange).</summary>
+		public void RequestPqsElevation(int targetWidth, float terrainMin, float terrainRange)
+		{
+			if (body == null || pqsBuilding || pqsFailed)
+			{
+				return;
+			}
+
+			if (!SCANUtil.isValidPQSTerrain(body))
+			{
+				pqsFailed = true;   // gas giants and every other PQS-less body: nothing to sample, say so once
+				return;
+			}
+
+			if (!SystemInfo.SupportsTextureFormat(TextureFormat.R16))
+			{
+				Log.Error($"[{body.bodyName}] device has no R16 support - no CPU-sampled PQS elevation map");
+				pqsFailed = true;
+				return;
+			}
+
+			int maxSide = SystemInfo.maxTextureSize > 0 ? SystemInfo.maxTextureSize : 2048;
+			int want = Mathf.Min(Mathf.Max(64, targetWidth * 2), maxSide);
+
+			if (pqsElevationTexture != null && haveWidth >= want
+				&& terrainMin == haveMin && terrainRange == haveRange)
+			{
+				return;   // already holding this fine, at this span
+			}
+
+			pqsWidth = want;
+			pqsHeight = Mathf.Max(1, want / 2);
+			pqsMin = terrainMin;
+			pqsRange = terrainRange > 0f ? terrainRange : 1f;
+			pqsElevationSamples = new ushort[pqsWidth * pqsHeight];   // zeros: an elevation below the span's floor encodes as 0, like a shipped Height DDS clamps
+			pqsRow = pqsCol = 0;
+			pqsBuilding = true;
+			pqsRequestedAt = Time.realtimeSinceStartup;
+
+			// PQS must be resident to sample it - the same refcounted Data claim SCANdata.generateHeightMap takes.
+			if (SCANcontroller.controller != null)
+			{
+				SCANcontroller.controller.loadPQS(body);
+			}
+
+			string replacing = pqsElevationTexture != null ? $" (replacing {pqsElevationTexture.width}px at span [{haveMin:F0}, +{haveRange:F0}])" : "";
+			SCANUtil.SCANlog($"[{body.bodyName}] sampling PQS elevation into a {pqsWidth}x{pqsHeight} R16 map over [{terrainMin:F0}, +{terrainRange:F0}] m, queued across frames{replacing}");
+		}
+
+		/// <summary>Sample the build in flight until deadlineTicks (a System.Diagnostics.Stopwatch timestamp),
+		/// resuming mid-row where it stopped. Always takes at least one 256-column chunk so a starling budget can
+		/// never stall the queue; completes the map - uploads the R16 texture, releases the PQS claim - on the last row.</summary>
+		internal void PumpPqsElevation(long deadlineTicks)
+		{
+			if (!pqsBuilding || pqsElevationSamples == null)
+			{
+				return;
+			}
+
+			PQS controller = body != null ? body.pqsController : null;
+
+			if (controller == null)
+			{
+				FailPqsElevation("the body's PQS went away mid-build");   // scene change under a queued build: drop it, not crash the pump
+				return;
+			}
+
+			double radius = controller.radius;
+			float invRange = 65535f / pqsRange;
+			int rowStride = pqsWidth;
+
+			while (pqsRow < pqsHeight)
+			{
+				// Row y is latitude -90 + 180 * (y + 0.5) / height: row 0 straddles the south pole, as v = 0 does.
+				double rlat = Mathf.Deg2Rad * (-90.0 + 180.0 * (pqsRow + 0.5) / pqsHeight);
+				double cosLat = Math.Cos(rlat), sinLat = Math.Sin(rlat);
+
+				for (; pqsCol < pqsWidth; pqsCol++)
+				{
+					// heightCoords' layout: column 0 at 90 E, longitude decreasing westward (SCANVisualComposite).
+					double rlon = Mathf.Deg2Rad * (90.0 - 360.0 * (pqsCol + 0.5) / pqsWidth);
+					Vector3d dir = new Vector3d(cosLat * Math.Cos(rlon), sinLat, cosLat * Math.Sin(rlon));
+
+					float elev;
+
+					try
+					{
+						elev = (float)(controller.GetSurfaceHeight(dir) - radius);
+					}
+					catch (Exception e)
+					{
+						// generateHeightMap probes one sample before it starts for the same reason: a body whose
+						// PQS throws under sampling must not take the pump - and with it every frame - down.
+						FailPqsElevation($"GetSurfaceHeight threw at lon {90.0 - 360.0 * (pqsCol + 0.5) / pqsWidth:F1}, lat {-90.0 + 180.0 * (pqsRow + 0.5) / pqsHeight:F1} - {e.Message}");
+						return;
+					}
+
+					pqsElevationSamples[pqsRow * rowStride + pqsCol] = (ushort)(Mathf.Clamp01((elev - pqsMin) / pqsRange) * invRange + 0.5f);
+
+					// Budget check every 256 columns, and never before a chunk is done: one wide row splits across
+					// pumps rather than making a long frame of itself.
+					if ((pqsCol & 0xFF) == 0xFF && System.Diagnostics.Stopwatch.GetTimestamp() >= deadlineTicks)
+					{
+						return;
+					}
+				}
+
+				pqsRow++;
+				pqsCol = 0;
+			}
+
+			CompletePqsElevation();
+		}
+
+		// Give up on the build in flight: drop its samples and its PQS claim, log once, never ask again this session.
+		private void FailPqsElevation(string reason)
+		{
+			pqsBuilding = false;
+			pqsFailed = true;
+			pqsElevationSamples = null;
+
+			if (SCANcontroller.controller != null && body != null)
+			{
+				SCANcontroller.controller.unloadPQS(body);   // the Data claim RequestPqsElevation took, given back
+			}
+
+			Log.Error($"[{(body != null ? body.bodyName : "?")}] CPU-sampled PQS elevation build abandoned: {reason}");
+		}
+
+		private void CompletePqsElevation()
+		{
+			pqsBuilding = false;
+
+			try
+			{
+				Texture2D tex = new Texture2D(pqsWidth, pqsHeight, TextureFormat.R16, false, true)
+				{
+					name = $"SCANsat {body.name} PQS elevation",
+					wrapModeU = TextureWrapMode.Repeat,   // longitude wraps at the seam, as every other source here does
+					wrapModeV = TextureWrapMode.Clamp,
+					filterMode = FilterMode.Bilinear,
+				};
+
+				// R16 texels are little-endian on every platform Unity runs here, so the staging buffer's bytes
+				// are the texture's bytes as-is (this Unity version's LoadRawTextureData takes byte[] only).
+				byte[] raw = new byte[pqsElevationSamples.Length * 2];
+				Buffer.BlockCopy(pqsElevationSamples, 0, raw, 0, raw.Length);
+				tex.LoadRawTextureData(raw);
+				tex.Apply(false, true);   // upload, then drop the CPU-side copy - the samples' only other use is gone
+
+				pqsElevationSamples = null;
+				haveWidth = pqsWidth;
+				haveMin = pqsMin;
+				haveRange = pqsRange;
+
+				if (pqsElevationTexture != null)
+				{
+					destroyTexture(pqsElevationTexture);   // the map this replaces: only now is it safe to drop
+				}
+
+				pqsElevationTexture = tex;
+				SCANUtil.SCANlog($"[{body.bodyName}] PQS elevation map completed: {pqsWidth}x{pqsHeight} R16, uploaded in {(Time.realtimeSinceStartup - pqsRequestedAt) * 1000f:F0} ms since the request");
+			}
+			catch (Exception e)
+			{
+				pqsFailed = true;
+				pqsElevationSamples = null;
+				failSlot(TextureType.Height, $"CPU-sampled PQS elevation map could not be uploaded for {body.name}");
+				Log.Exception(e);
+			}
+			finally
+			{
+				if (SCANcontroller.controller != null)
+				{
+					SCANcontroller.controller.unloadPQS(body);   // the Data claim RequestPqsElevation took; refcounted, so an open map's own claim stands
+				}
+			}
+		}
 
 		private void BuildBiomeTexture()
 		{

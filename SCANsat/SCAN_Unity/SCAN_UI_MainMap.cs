@@ -957,7 +957,7 @@ namespace SCANsat.SCAN_Unity
 			}
 
 			// Release this source's claim on the body's Visual textures, then the RT/material.
-			SCANcontroller.controller.UnloadVisualMapTexture(visualMap.Body, mapSource.Data);
+			SCANcontroller.controller.UnloadMapTexture(visualMap.Body, mapSource.Data);
 			visualMap.Destroy();
 			visualMap = null;
 		}

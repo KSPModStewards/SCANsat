@@ -148,11 +148,12 @@ namespace SCANsat
 		private List<CelestialBody> dataBodies = new List<CelestialBody>();
 		private CelestialBody bigMapBodyPQS;
 		private CelestialBody zoomMapBodyPQS;
-		private CelestialBody bigMapBodyVisual;
-		private CelestialBody zoomMapBodyVisual;
 
-		/* Visual Map Texture Data */
-		private Dictionary<CelestialBody, SCANtextures> mapTextureHandler = new Dictionary<CelestialBody, SCANtextures>();
+		/* Visual Map Texture Data - the session's per-body texture handlers (SCANtextures.cs): one handler per
+		 * claimed body, created lazily through Ensure, released whole on teardown. Loading and unloading happen
+		 * in contexts through the handler itself (EnsureVisualLoaded / EnsureHeightLoaded / ReleaseVisual ...),
+		 * so what lives here is only the table that keeps handlers alive between claims. */
+		private readonly TextureAtlas textureAtlas = new TextureAtlas();
 		private CelestialBody bigMapBodyScaledSpace;
 		private CelestialBody zoomMapBodyScaledSpace;
 		private CelestialBody dataBodyScaledSpace;   // the small main map
@@ -231,48 +232,6 @@ namespace SCANsat
 			}
 		}
 
-		// Returns the body's ORIGINAL ScaledSpace color/normal textures (already resident on the
-		// GPU) with no readable CPU copy - for the GPU Visual-map compositor (SCANmap). Returns
-		// false if the material/texture isn't ready (e.g. a 1x1 on-demand placeholder), so the
-		// caller retries once loadOnDemandScaledSpace has run.
-		internal bool getScaledSpaceSource(CelestialBody b, out Texture colorTex, out Texture normalTex, out Material material, out Texture gasRamp)
-		{
-			colorTex = null;
-			normalTex = null;
-			gasRamp = null;
-
-			GetVisualMapTexturesForBody(b, out material, out string gasRampTextureName, out string colorMapTextureName, out string normalMapTextureName);
-
-			if (material == null)
-			{
-				return false;
-			}
-
-			if (colorMapTextureName != null)
-			{
-				colorTex = material.GetTexture(colorMapTextureName);
-			}
-
-			if (normalMapTextureName != null)
-			{
-				normalTex = material.GetTexture(normalMapTextureName);
-			}
-
-			// Non-null only for a gas giant, whose "colour map" is a cloud pattern (see
-			// GetVisualMapTexturesForBody): the gradient the composite looks that pattern up in.
-			if (gasRampTextureName != null)
-			{
-				gasRamp = material.GetTexture(gasRampTextureName);
-			}
-
-			if (colorTex == null || colorTex.width <= 1 || colorTex.height <= 1)
-			{
-				return false;
-			}
-
-			return true;
-		}
-
 		/// <summary>
 		/// The Visual map's GPU source textures for a body, for a map that needs targetWidth pixels
 		/// across 360 degrees. A SCANSAT_BODY_TEXTURES cfg wins: its files are loaded at the mip that
@@ -280,66 +239,25 @@ namespace SCANsat
 		/// ScaledSpace textures, which must already be resident (see getScaledSpaceSource) - or are
 		/// paged in here when a cfg the OnDemand paths trusted turns out not to load (see cfgFallback).
 		/// </summary>
-		internal bool getVisualSource(CelestialBody b, int targetWidth, out Texture colorTex, out Texture normalTex, out int normalYChannel, out Texture gasRamp, out bool fromConfig)
+		internal bool getVisualSource(CelestialBody b, int targetWidth, out Texture colorTex, out Texture normalTex, out int normalYChannel, out Texture gasRamp)
 		{
 			colorTex = null;
 			normalTex = null;
 			normalYChannel = 0;
 			gasRamp = null;
-			fromConfig = false;
 
 			if (b == null)
 			{
 				return false;
 			}
 
-			mapTextureHandler.TryGetValue(b, out SCANtextures t);
+			SCANtextures t = textureAtlas.Get(b);
+			t.EnsureVisualLoaded(targetWidth);
 
-			if (t != null && t.HasConfig && t.EnsureVisualLoaded(targetWidth))
-			{
-				colorTex = t.ColorTexture;
-				normalTex = t.NormalTexture;
-				normalYChannel = t.NormalYChannel;
-				fromConfig = true;
-				return true;
-			}
-
-			// A body on Parallax's scaled shader: Parallax unloads an off-screen body's textures as soon as it
-			// looks, so what getScaledSpaceSource loads for us is gone by the next composite, and each one
-			// loaded them again - ~200 ms a frame through a map's whole reveal. The copy made on the first
-			// load stands in from then on.
-			if (parallaxCopies.TryGetValue(b, out ParallaxCopy copy) && copy.color != null)
-			{
-				parallaxCopyOrder.Remove(b);
-				parallaxCopyOrder.Add(b);
-				colorTex = copy.color;
-				normalTex = copy.normal;
-				normalYChannel = copy.normalYChannel;
-				return true;
-			}
-
-			bool parallax = usesParallaxScaled(b);
-			if (!getScaledSpaceSource(b, out colorTex, out normalTex, out _, out gasRamp))
-			{
-				// A cfg body whose colour map would not load: OnDemand was told to skip it back in
-				// setBody, before the load could fail, so its own textures are not resident. Page them
-				// in here and take them instead of showing nothing.
-				if (!cfgFallback(b, t) || !getScaledSpaceSource(b, out colorTex, out normalTex, out _, out gasRamp))
-				{
-					colorTex = null;   // never hand back OnDemand's 1x1 placeholder (getScaledSpaceSource assigns it before rejecting it)
-					normalTex = null;
-					gasRamp = null;
-					return false;
-				}
-			}
-
-			Texture2D n2d = normalTex as Texture2D;
-			normalYChannel = n2d != null ? SCANtextures.NormalYChannelFor(n2d.format) : 0;
-
-			if (parallax && gasRamp == null)
-			{
-				keepParallaxCopy(b, ref colorTex, ref normalTex, normalYChannel);
-			}
+			colorTex = t.ColorTexture;
+			normalTex = t.NormalTexture;
+			normalYChannel = t.NormalYChannel;
+			gasRamp = t.CloudPatternTexture;   // gas giants: the composite looks this body's cloud pattern up in it (_GasGiant branch); null for every other body
 
 			return true;
 		}
@@ -429,30 +347,6 @@ namespace SCANsat
 			}
 
 			parallaxCopyOrder.Remove(b);
-		}
-
-		/// <summary>
-		/// The body declares a SCANSAT_BODY_TEXTURES colorMap that will not load. The cfg promised to
-		/// replace ScaledSpace, so loadOnDemandScaledSpace skipped this body - the skip happens in
-		/// setBody, before the first EnsureLoaded, so the failure is only known here. Remember it (both
-		/// OnDemand paths treat the body as an ordinary one from now on) and ask Kopernicus for its
-		/// textures. Not one-shot: two maps on the same body can evict each other's copy, and the next
-		/// composite has to be able to ask again.
-		/// </summary>
-		private bool cfgFallback(CelestialBody b, SCANtextures t)
-		{
-			if (t == null || !t.ColorFailed || b.scaledBody == null || !SCAN_Settings_Config.Instance.VisibleMapsActive)
-			{
-				return false;
-			}
-
-			if (SCANtextures.MarkColorFailed(b))
-			{
-				Log.Error($"[{b.bodyName}] Visual: SCANSAT_BODY_TEXTURES colorMap could not be loaded; falling back to this body's ScaledSpace textures");
-			}
-
-			SCANkopernicus.LoadOnDemand(b);
-			return true;
 		}
 
 		public static List<SCANterrainConfig> EncodeTerrainConfigs
@@ -1149,7 +1043,38 @@ namespace SCANsat
 				checkHeightMapStatus();
 			}
 
+			pumpPqsElevation();
 			pumpGroundTrackRendering();
+		}
+
+		/// <summary>
+		/// One frame's worth of every queued CPU-sampled PQS elevation build (SCANtextures.RequestPqsElevation),
+		/// under the same shared per-frame budget the map and height-map builds run on (SCANmap.claimBuildBudget):
+		/// each pending handler samples until this frame's allowance is spent, resuming mid-row next frame. Nothing
+		/// is queued in the common case - a body with a memory-mapped Height file never asks - so this is one
+		/// dictionary walk and out on frames without a build.
+		/// </summary>
+		private void pumpPqsElevation()
+		{
+			long start = System.Diagnostics.Stopwatch.GetTimestamp();
+			long deadline = start + Math.Max(SCANmap.claimBuildBudget(), 0);
+			bool anyPending = false;
+
+			foreach (SCANtextures t in textureAtlas.Handlers)
+			{
+				if (!t.PqsElevationPending)
+				{
+					continue;
+				}
+
+				anyPending = true;
+				t.PumpPqsElevation(deadline);
+			}
+
+			if (anyPending)
+			{
+				SCANmap.reportBuildBudgetUsed(System.Diagnostics.Stopwatch.GetTimestamp() - start);
+			}
 		}
 
 		private IEnumerator WaitForScienceUpdate()
@@ -1410,19 +1335,15 @@ namespace SCANsat
 				unloadPQS(dataBodies[i]);
 			}
 
-			// GPU textures loaded for Visual maps are not scene-managed either.
-			foreach (SCANtextures t in mapTextureHandler.Values)
-			{
-				t.Release();
-			}
-			mapTextureHandler.Clear();
+			// GPU textures and memory maps loaded for Visual maps are not scene-managed either: the atlas
+			// releases every handler it ever created, builds included.
+			textureAtlas.ReleaseAll();
 			while (parallaxCopyOrder.Count > 0)
 			{
 				releaseParallaxCopy(parallaxCopyOrder[0]);
 			}
 
 			SCANmirageAtlas.ReleaseAll();
-			SCANtextures.ReleaseBiomeTextures();
 			SCANmirage.ReleaseAll();
 		}
 
@@ -1653,145 +1574,6 @@ namespace SCANsat
 			SCANkopernicus.UnloadPQS(b);
 		}
 
-		internal void loadOnDemandScaledSpace(CelestialBody b, mapSource s)
-		{
-			// Bodies with a SCANSAT_BODY_TEXTURES cfg never touch Kopernicus OnDemand: the Visual map
-			// reads its own mip of the declared files, so forcing the full-size ScaledSpace textures in
-			// (or out) would only cost VRAM and a stall. A body whose declared colour map failed to
-			// load is not one of them any more (see UseConfigFor): it pages in and out like any other.
-			if (SCANtextures.UseConfigFor(b))
-			{
-				return;
-			}
-
-			if (!SCAN_Settings_Config.Instance.VisibleMapsActive)
-			{
-				return;
-			}
-
-			if (b == null)
-			{
-				return;
-			}
-
-			if (b.scaledBody == null)
-			{
-				return;
-			}
-
-			switch (s)
-			{
-				case mapSource.BigMap:
-					if (bigMapBodyVisual != null && bigMapBodyVisual == b)
-					{
-						return;
-					}
-
-					bigMapBodyVisual = b;
-
-					if (zoomMapBodyVisual != null && zoomMapBodyVisual == b)
-					{
-						return;
-					}
-
-					break;
-				case mapSource.ZoomMap:
-					if (zoomMapBodyVisual != null && zoomMapBodyVisual == b)
-					{
-						return;
-					}
-
-					zoomMapBodyVisual = b;
-
-					if (bigMapBodyVisual != null && bigMapBodyVisual == b)
-					{
-						return;
-					}
-
-					break;
-			}
-
-			SCANUtil.SCANdebugLog("[SCANmem] OnDemand LOAD {0} src={1} texMem={2:F1}MB", b.bodyName, s, UnityEngine.Texture.currentTextureMemory / 1048576f);
-				SCANkopernicus.LoadOnDemand(b);
-		}
-
-		internal void unloadOnDemandScaledSpace(CelestialBody b, mapSource s)
-		{
-			// Bodies with a SCANSAT_BODY_TEXTURES cfg never touch Kopernicus OnDemand: the Visual map
-			// reads its own mip of the declared files, so forcing the full-size ScaledSpace textures in
-			// (or out) would only cost VRAM and a stall. A body whose declared colour map failed to
-			// load is not one of them any more (see UseConfigFor): it pages in and out like any other.
-			if (SCANtextures.UseConfigFor(b))
-			{
-				return;
-			}
-
-			if (!SCANkopernicus.KopernicusLoaded)
-			{
-				return;
-			}
-
-			if (!SCAN_Settings_Config.Instance.VisibleMapsActive)
-			{
-				return;
-			}
-
-			if (b == null)
-			{
-				return;
-			}
-
-			if (b.scaledBody == null)
-			{
-				return;
-			}
-
-			switch (s)
-			{
-				case mapSource.BigMap:
-					bigMapBodyVisual = null;
-
-					if (zoomMapBodyVisual != null && zoomMapBodyVisual == b)
-					{
-						return;
-					}
-
-					break;
-				case mapSource.ZoomMap:
-					zoomMapBodyVisual = null;
-
-					if (bigMapBodyVisual != null && bigMapBodyVisual == b)
-					{
-						return;
-					}
-
-					break;
-			}
-
-			bool setInactive = false;
-
-			switch (HighLogic.LoadedScene)
-			{
-				case GameScenes.SPACECENTER:
-					setInactive = true;
-					break;
-				case GameScenes.TRACKSTATION:
-					setInactive = !InCurrentBodyFamily(b);
-					break;
-				case GameScenes.FLIGHT:
-					setInactive = !InCurrentBodyFamily(b);
-					break;
-			}
-
-			if (!setInactive)
-			{
-				return;
-			}
-
-			SCANUtil.SCANdebugLog("[SCANmem] OnDemand UNLOAD {0} src={1} texMem={2:F1}MB", b.bodyName, s, UnityEngine.Texture.currentTextureMemory / 1048576f);
-				SCANkopernicus.UnloadOnDemand(b);
-		}
-
 		private bool InCurrentBodyFamily(CelestialBody b)
 		{
 			switch (HighLogic.LoadedScene)
@@ -1867,75 +1649,6 @@ namespace SCANsat
 
 		}
 
-		void GetVisualMapTexturesForBody(CelestialBody b, out Material material, out string gasRampTextureName, out string colorMapTextureName, out string normalMapTextureName)
-		{
-			material = null;
-			colorMapTextureName = null;
-			normalMapTextureName = null;
-			gasRampTextureName = null;
-
-			if (b.scaledBody == null)
-			{
-				return;
-			}
-
-			MeshRenderer scaledMesh = b.scaledBody.GetComponent<MeshRenderer>();
-
-			if (scaledMesh == null)
-			{
-				return;
-			}
-
-			material = scaledMesh.sharedMaterial; // TODO: what if there are multiple materials?  do we need to check all of them?
-			string shaderName = material.shader.name;
-
-			// A gas giant (Terrain/Gas Giant: Jool and everything templated on it) has no colour map to
-			// read. KSP builds its colour by looking a cloud PATTERN up in a 1-D gradient - Jool's
-			// _CloudColorMap is a 2x4096 ramp of greens - and both patterns are masks: _CloudPatternTexture
-			// keeps one cloud layer in red and another in green, _DetailCloudPatternTexture is a
-			// single-channel BC4 detail that the shader TILES. Drawing a pattern as if it were a colour
-			// map is what made Jool's Visual map come out red. Hand the composite the un-tiled pattern
-			// plus the ramp instead and let it do the lookup (SCANVisualComposite's _GasGiant branch).
-			// Decided by what the material actually has, not by the shader's name, so a stripped or
-			// re-shadered gas giant (Kopernicus, planet packs) is judged on its own textures; KSP's
-			// low-quality gas giant material has a real _MainTex and falls through to the checks below.
-			if (material.HasProperty("_CloudPatternTexture") && material.HasProperty("_CloudColorMap")
-				&& material.GetTexture("_CloudPatternTexture") != null && material.GetTexture("_CloudColorMap") != null)
-			{
-				colorMapTextureName = "_CloudPatternTexture";
-				gasRampTextureName = "_CloudColorMap";
-				normalMapTextureName = material.HasProperty("_NormalMap") ? "_NormalMap" : null;
-				return;
-			}
-			// HapkeScaled is Sol's Parallax-dependent scaled shader (from the simplify_map_drawing branch).
-			else if (shaderName.Contains("ParallaxScaled") || shaderName.Contains("HapkeScaled"))
-			{
-				SCANparallaxContinued.LoadParallax(b, ref material);
-				colorMapTextureName = "_ColorMap";
-				// Parallax normal maps are BC5 (Y in green). The shader selects the channel by format
-				// (_NormalYChannel); that is what the old "doesn't work with parallax" note was about.
-				normalMapTextureName = "_BumpMap";
-				return;
-			}
-			else if (material.HasProperty("_MainTex"))
-			{
-				colorMapTextureName = "_MainTex";
-			}
-			else if (material.HasProperty("_ColorMap"))
-			{
-				colorMapTextureName = "_ColorMap";
-			}
-
-			if (material.HasProperty("_BumpMap"))
-			{
-				normalMapTextureName = "_BumpMap";
-			}
-			else if (material.HasProperty("_NormalMap"))
-			{
-				normalMapTextureName = "_NormalMap";
-			}
-		}
-
 		internal void LoadVisualMapTexture_Renamed(CelestialBody b, mapSource s)
 		{
 			if (!SCAN_Settings_Config.Instance.VisibleMapsActive)
@@ -1965,22 +1678,19 @@ namespace SCANsat
 			}
 
 			// Register the body; its textures load lazily, at the needed mip, in getVisualSource.
-			if (!mapTextureHandler.ContainsKey(b))
-			{
-				mapTextureHandler.Add(b, new SCANtextures(b));
-			}
+			textureAtlas.EnsureLoaded(b);
 		}
 
-		public SCANtextures GetSCANtextures(CelestialBody b)
+		public SCANtextures GetTextures(CelestialBody b)
 		{
-			if (mapTextureHandler.ContainsKey(b))
+			if (b == null || !SCAN_Settings_Config.Instance.VisibleMapsActive)
 			{
-				return mapTextureHandler[b];
+				return null;
 			}
-			return null;
+			return textureAtlas.Get(b);
 		}
 
-		internal void UnloadVisualMapTexture(CelestialBody b, mapSource s)
+		internal void UnloadMapTexture(CelestialBody b, mapSource s)
 		{
 			if (!SCAN_Settings_Config.Instance.VisibleMapsActive)
 			{
@@ -2014,11 +1724,7 @@ namespace SCANsat
 				return;
 			}
 
-			if (mapTextureHandler.TryGetValue(b, out SCANtextures t))
-			{
-				t.Release();
-				mapTextureHandler.Remove(b);
-			}
+			textureAtlas.Destroy(b);
 		}
 
 		// Ground tracks used to be drawn from OnGUI, but Unity composites that pass after every camera and after all UGUI

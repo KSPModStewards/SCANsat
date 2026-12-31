@@ -44,8 +44,7 @@ Shader "Hidden/SCANsat/VisualComposite"
 		_RowMin ("Row Min", Float) = 0
 		_RowMax ("Row Max", Float) = 1000000
 		_HasSource ("Has Visual Source", Float) = 1
-		_MirageColor ("Visual From Mirage Tiles", Float) = 0
-		_HeightMirage ("Live Height From Mirage Tiles (Altimetry)", Float) = 0
+		_UseMirage ("Drawn From Mirage Tiles (Visual colour or Altimetry height)", Float) = 0
 		_MirageTiles ("Mirage Colour Tiles", 2D) = "gray" {}
 		_MirageNormals ("Mirage Normal Tiles", 2D) = "gray" {}
 		_MirageIndirection ("Mirage Tile Slots", 2D) = "black" {}
@@ -95,13 +94,13 @@ Shader "Hidden/SCANsat/VisualComposite"
 			float _NormalYChannel;  // 1: Y in green (DXT5nm, BC5); 0: Y in blue (uncompressed RGB normals)
 			float _GasGiant;        // 1: _ScaledColor is a cloud pattern, not a colour map (see gasColor)
 
-			// Visual from a Mirage body's colour tiles instead of _ScaledColor (SCANmirageAtlas): one cube
+			// Drawn from a Mirage body's tiles instead of the CPU-side sources (SCANmirageAtlas): one cube
 			// level of the whole body in an atlas of slots (a tile and its border), level 0's six in slots 0-5.
-			float _MirageColor;           // 1: Visual samples the Mirage atlases (mirageUV)
-			// 1: Altimetry reads its heights live from the body's height tiles through mirageHeight, bound in
-			// the same samplers as Visual's colour (SCANmap.composite binds them per mode). No new sampler:
-			// the map pass already references these for its Visual branch.
-			float _HeightMirage;
+			// 1: Visual samples the colour atlases (mirageUV) and Altimetry reads its heights live from the
+			// height tiles through mirageHeight - the two modes are exclusive per composite, so this one flag
+			// says which source the map draws from for both. No new sampler: the map pass already references
+			// these for its Visual branch.
+			float _UseMirage;
 			sampler2D _MirageTiles;       // colour, bilinear: a slot's border keeps the filter seamless across tiles
 			sampler2D _MirageNormals;     // normals in the same slots, BC5: r = 0.5 - 0.5 east, g = 0.5 - 0.5 north. Bound when _HasNormal
 			sampler2D _MirageIndirection; // per tile of the level, point-sampled at (tx, face * n + ty): rg = slot column and row / 255, a = 1 once landed
@@ -656,8 +655,7 @@ Shader "Hidden/SCANsat/VisualComposite"
 					else
 					{
 						// Geographic cache: dUV is geoUVOf's equirect uv of the whole globe, inverted.
-						lon = dUV.x * 360.0 - 180.0;
-						lat = dUV.y * 180.0 - 90.0;
+						normalizeRaw(lon, lat);
 					}
 
 					float v = tex2Dlod(_HeightMap, float4(heightCoords(lon, lat) / _HeightMapSize.xy, 0.0, 0.0)).r;
@@ -776,7 +774,7 @@ Shader "Hidden/SCANsat/VisualComposite"
 					if (covHas(cov, 0.0) || covHas(cov, 1.0))
 					{
 						// A Mirage body's Altimetry reads its heights live from the height tiles (SCANmap.composite
-						// binds them and sets _HeightMirage), not from the window's elevation texture: every composite -
+						// binds them and sets _UseMirage), not from the window's elevation texture: every composite -
 						// including a gesture's refreshView - re-reads at the new offsets, so the map tracks the pointer
 						// with no re-sample and no settle. The metres are the same PQS span rescale pass 1 applies to
 						// this function; xTie -1 locates as mirageUV does for colour, and a tile still landing stands in
@@ -784,7 +782,7 @@ Shader "Hidden/SCANsat/VisualComposite"
 						// _ElevationTex through elevAt, which stands in from the body's memory-mapped Height map
 						// wherever a cell is not sampled yet.
 						float elev;
-						if (_HeightMirage > 0.5)
+						if (_UseMirage > 0.5)
 						{
 							float rlat = lat * DEG2RAD;
 							float rlon = lon * DEG2RAD;
@@ -944,7 +942,7 @@ Shader "Hidden/SCANsat/VisualComposite"
 					if (visHi)
 					{
 						float3 mUV = float3(0.0, 0.0, 0.0);
-						if (_MirageColor > 0.5)
+						if (_UseMirage > 0.5)
 						{
 							mUV = mirageUV(lon, lat);
 							col = mirageSample(_MirageDetailTiles, _MirageTiles, mUV);
@@ -959,7 +957,7 @@ Shader "Hidden/SCANsat/VisualComposite"
 								// Mirage keeps the north component in green, as BC5 sources do here, and with the same
 								// sign as the equirect normal maps (measured: SCANautoTest's shading check)
 								float ny;
-								if (_MirageColor > 0.5)
+								if (_UseMirage > 0.5)
 									ny = mirageSample(_MirageDetailNormals, _MirageNormals, mUV).g;
 								else
 									ny = normalY(tex2Dgrad(_ScaledNormal, visUV, visDX, visDY));
@@ -977,7 +975,7 @@ Shader "Hidden/SCANsat/VisualComposite"
 						float2 q = float2(floor(fLon * 512.0) / 512.0, floor(fLat * 256.0) / 256.0);
 						// The floor() step makes the derivative spike at every block edge, which would pick a
 						// coarse mip there. Level 0 is what the CPU did (GetPixelBilinear on the base level).
-						if (_MirageColor > 0.5)
+						if (_UseMirage > 0.5)
 							col = mirageSample(_MirageDetailTiles, _MirageTiles, mirageUV((1.0 - q.x) * 360.0 - 270.0, q.y * 180.0 - 90.0));   // q back to lon/lat (fLon/fLat above)
 						else
 							col = tex2Dlod(_ScaledColor, float4(q, 0.0, 0.0));
