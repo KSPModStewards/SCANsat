@@ -654,8 +654,12 @@ Shader "Hidden/SCANsat/VisualComposite"
 					}
 					else
 					{
-						// Geographic cache: dUV is geoUVOf's equirect uv of the whole globe, inverted.
-						normalizeRaw(lon, lat);
+						// Geographic cache: dUV is geoUVOf's equirect uv of the whole globe, inverted - and these two
+						// assignments are where lon/lat come from at all in this branch; leaving them uninitialised read
+						// whatever the register held, so every underfilled cell on a geographic-cache map sampled
+						// _HeightMap at a random longitude (Slope's neighbours and Biome's height underlay came out wrong).
+						lon = dUV.x * 360.0 - 180.0;
+						lat = dUV.y * 180.0 - 90.0;
 					}
 
 					float v = tex2Dlod(_HeightMap, float4(heightCoords(lon, lat) / _HeightMapSize.xy, 0.0, 0.0)).r;

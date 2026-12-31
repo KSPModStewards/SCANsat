@@ -744,9 +744,11 @@ namespace SCANsat.SCAN_Map
 				return null;
 			}
 
-			SCANtextures t = SCANcontroller.controller.GetTextures(body);
+			// GetTextures hands back null with VisibleMapsActive off (and the controller is gone between scenes):
+			// nothing retained to seed from, as ever.
+			SCANtextures t = SCANcontroller.controller != null ? SCANcontroller.controller.GetTextures(body) : null;
 
-			if (!t.TryGetCpuElevation(mapwidth, mapheight, out float[,] grid))
+			if (t == null || !t.TryGetCpuElevation(mapwidth, mapheight, out float[,] grid))
 			{
 				SCANUtil.SCANlog("[{0}] {1}: no retained CPU elevation grid at {2}x{3} - not seeded", body.bodyName, mType, mapwidth, mapheight);
 				return null;
@@ -791,7 +793,13 @@ namespace SCANsat.SCAN_Map
 				return;
 			}
 
-			SCANtextures t = SCANcontroller.controller.GetTextures(body);
+			SCANtextures t = SCANcontroller.controller != null ? SCANcontroller.controller.GetTextures(body) : null;
+
+			if (t == null)
+			{
+				return;   // nothing to publish into
+			}
+
 			t.PublishCpuElevation(big_heightmap, mapwidth, mapheight);
 		}
 
@@ -1935,12 +1943,25 @@ namespace SCANsat.SCAN_Map
 
 		private void applyBiomeToMaterial(Material mat)
 		{
-			// Get biomes from Kopernicus's biome map texture
-			SCANtextures t = SCANcontroller.controller.GetTextures(body);
-			t.EnsureBiomeLoaded();
-			buildBiomeLUT();
+			// Get biomes from Kopernicus's biome map texture. GetTextures hands back null with VisibleMapsActive off
+			// (and the controller is gone between scenes), and a body without a usable biome grid has no texture to
+			// build: bind nothing rather than throw - the mode draws its no-data fill anyway, and the toggles below
+			// do not depend on any of it.
+			SCANtextures t = SCANcontroller.controller != null ? SCANcontroller.controller.GetTextures(body) : null;
+
+			Texture biomeTex = null;
+			int lutCount = 1;
+
+			if (t != null && body.BiomeMap != null)
+			{
+				t.EnsureBiomeLoaded();
+				buildBiomeLUT();
+				biomeTex = t.BiomeTexture;
+				lutCount = biomeTex != null ? biomeLUTCount : 1;
+			}
+
 			mat.SetTexture("_BiomeLUT", biomeLUT);
-			applyMapToMaterial(mat, "_BiomeMap", t.BiomeTexture, t.BiomeTexture != null ? biomeLUTCount : 1);
+			applyMapToMaterial(mat, "_BiomeMap", biomeTex, lutCount);
 
 			// Per-source toggles: the owning window's own settings block (see SCANmapProfile.BiomeToggles).
 			profile.BiomeToggles(out bool border, out float biomeTransparency);
@@ -2441,6 +2462,11 @@ namespace SCANsat.SCAN_Map
 		// 1-D LUT of the body's stock biome mapColors, indexed by the biome fraction. Cached per body.
 		private void buildBiomeLUT()
 		{
+			if (body == null || body.BiomeMap == null)
+			{
+				return;   // nothing to bake: the caller binds a stale-or-null LUT and _BiomeMapSize.w = 1 with no texture
+			}
+
 			int n = body.BiomeMap.Attributes.Length;
 			// The body index rather than the body itself: these maps are static and outlive a scene, so
 			// holding the CelestialBody here kept the last browsed body's object alive for the session.
@@ -2740,9 +2766,14 @@ namespace SCANsat.SCAN_Map
 			customResourceMax = max;
 		}
 
-		// The biomes this map shows, in the body's order: those of its biome-scanned pixels, read from the
-		// biome index cache once rows are built (the zoom and big maps' legends list them). The cache holds
-		// every pixel's biome, scanned or not - the shader masks the unscanned - so coverage is tested here.
+		// The body's biome palette entries that are visible on this map, for its legend - memoised on everything
+		// that changes what is in view (framing plus the coverage checksum), so repeated queries between passes cost
+		// nothing. Null while no biome cell is scanned yet or the body has no readable biome grid: the callers keep
+		// their previous list until there is something to say, as ever.
+		private int biomesKey;
+		private bool biomesCacheValid;
+		private List<CBAttributeMapSO.MapAttribute> biomesCache;
+
 		internal List<CBAttributeMapSO.MapAttribute> BiomesInView()
 		{
 			if (body == null || data == null)
@@ -2750,18 +2781,32 @@ namespace SCANsat.SCAN_Map
 				return null;
 			}
 
-			CBAttributeMapSO.MapAttribute[] atts = body.BiomeMap.Attributes;
-			CBAttributeMapSO.MapAttribute[] pal = SCANUtil.GetOrBuildPalette(body);
-			bool[] seen = new bool[atts.Length];
+			int key = gpuConfigHash();   // body, mode, projection, size, scale, offsets and the coverage checksum
+			key = unchecked(key * 397 + startLine);
+			key = unchecked(key * 397 + stopLine);
+			if (biomesCacheValid && biomesKey == key)
+			{
+				return biomesCache;
+			}
 
-			// Biome coverage per 1-degree cell, read once (SCANUtil.isCovered per pixel, through its delegates, took
-			// 12-21 ms on a big map): the test per pixel is then an array read, with isCovered's cell indexing
+			CBAttributeMapSO.MapAttribute[] atts = body.BiomeMap != null ? body.BiomeMap.Attributes : null;
+
+			if (atts == null || atts.Length == 0)
+			{
+				return null;
+			}
+
+			bool[] seen = new bool[atts.Length];
+			int found = 0;
+
+			// Biome coverage per 1-degree cell, read once: a pixel can only carry biomes where the Biome scanner has
+			// reported cells - the shader gates its biome branch on the same bits.
+			Int16[,] cov = data.Coverage;
 			bool[] covered = new bool[360 * 180];
 			int coveredCells = 0;
-			Int16[,] cov = data.Coverage;
-			for (int i = 0; i < 360; i++)
+			for (int i = 0; i < 360; ++i)
 			{
-				for (int j = 0; j < 180; j++)
+				for (int j = 0; j < 180; ++j)
 				{
 					if ((cov[i, j] & (Int16)SCANtype.Biome) != 0)
 					{
@@ -2771,40 +2816,57 @@ namespace SCANsat.SCAN_Map
 				}
 			}
 
-			bool everywhere = coveredCells == covered.Length;
-			int found = 0;
-
-			Texture2D biomeMap = SCANcontroller.controller.GetTextures(body).BiomeTexture as Texture2D;
-			for (int y = 0; y < biomeMap.height && coveredCells > 0 && found < atts.Length; y++)
+			biomesCacheValid = false;   // nothing to memoise until a scan says otherwise
+			if (coveredCells == 0)
 			{
-				double rawLat = (y * 1.0f / biomeMap.height) - 90f + lat_offset;   // a geographic cache's grid, as prepRow samples it
+				return null;   // no biome data at all yet: the legend keeps its previous list
+			}
 
-				for (int x = 0; x < biomeMap.width; x++)
+			bool everywhere = coveredCells >= covered.Length;
+
+			// The indices come off the map's own CPU bytes with Kopernicus' blend rule - not off _BiomeMap itself,
+			// which is Kopernicus' full-resolution data (16384x8192 for Earth) and walking it texel by texel from
+			// the CPU both missed what this window shows and cost minutes per legend refresh. The scan below walks
+			// the map's own pixels instead - what the player actually sees - under the same rules the composite
+			// renders them: the geographic grid for a retained cache, pixelLonLat for a window, rows outside the RPM
+			// reserve skipped as drawn-clear.
+			byte[] grid;
+			int gw, gh;
+
+			if (!SCANtextures.TryGetBiomeGrid(body, out grid, out gw, out gh))
+			{
+				return null;   // no readable biome grid: nothing this scan could say that matches the drawn map
+			}
+
+			for (int row = Mathf.Max(0, startLine), rowEnd = Mathf.Min(mapheight - 1, stopLine); row <= rowEnd && found < atts.Length; ++row)
+			{
+				for (int col = 0; col < mapwidth && found < atts.Length; ++col)
 				{
-					int idx = Mathf.RoundToInt(biomeMap.GetPixel(x, y).r * 255);
-
-					if (idx < 0 || idx >= atts.Length || seen[idx])
+					double lon, lat;
+					if (profile.GeographicCache)
 					{
-						continue;
+						lon = ((double)col / mapscale) - 180.0 + lon_offset;   // a geographic cache's grid, as prepRow samples it
+						lat = ((double)row / mapscale) - 90.0 + lat_offset;
+					}
+					else if (!pixelLonLat(col, row, out lon, out lat))
+					{
+						continue;   // off the projection's disc: drawn clear, not visible
 					}
 
 					if (!everywhere)
 					{
-						double lon, lat = rawLat;
-						if (profile.GeographicCache)
-						{
-							lon = (x * 1.0f / biomeMap.width) - 180f + lon_offset;
-						}
-						else if (!pixelLonLat(x, y, out lon, out lat))
-						{
-							continue;
-						}
-
-						int ilon = ((int)(lon + 360 + 180)) % 360, ilat = ((int)(lat + 180 + 90)) % 180;
+						int ilon = ((int)(lon + 360 + 180)) % 360;
+						int ilat = ((int)(lat + 180 + 90)) % 180;
 						if (ilon < 0 || ilat < 0 || !covered[ilon * 180 + ilat])
 						{
 							continue;
 						}
+					}
+
+					int idx = biomeIndexAt(grid, gw, gh, lon, lat);
+					if (idx < 0 || idx >= atts.Length || seen[idx])
+					{
+						continue;
 					}
 
 					seen[idx] = true;
@@ -2812,6 +2874,7 @@ namespace SCANsat.SCAN_Map
 				}
 			}
 
+			CBAttributeMapSO.MapAttribute[] pal = SCANUtil.GetOrBuildPalette(body);
 			List<CBAttributeMapSO.MapAttribute> list = new List<CBAttributeMapSO.MapAttribute>();
 			for (int idx = 0; idx < atts.Length; idx++)
 			{
@@ -2821,7 +2884,63 @@ namespace SCANsat.SCAN_Map
 				}
 			}
 
+			biomesKey = key;
+			biomesCache = list;
+			biomesCacheValid = true;
 			return list;
+		}
+
+		// The raw biome index byte under a longitude/latitude, picked exactly as Kopernicus' GetPixelBiome - and the
+		// composite shader's biomeAt - picks it: blend the four surrounding texels' indices bilinearly and take the
+		// one nearest the blend, ties to the first in (b1, b2, b3, b4) order. Column 0 sits at 90 E with longitude
+		// decreasing westward and row 0 is the south pole - biomeCoords' turn written out for a CPU scan. The caller
+		// has validated the grid's shape (TryGetBiomeGrid).
+		private static int biomeIndexAt(byte[] data, int w, int h, double lon, double lat)
+		{
+			double turn = (lon - 90.0) / 360.0;
+			turn -= Math.Floor(turn);
+			double x = 1.0 - turn;
+			x = Math.Abs(x - Math.Floor(x));
+			double y = lat / 180.0 + 0.5;
+			if (y >= 1.0) { y = 0.99999994; }   // Utility.BitDecrement(1.0), as biomeCoords does for the pole
+			else if (y < 0.0) { y = 0.0; }
+
+			double cx = x * w;
+			double cy = y * h;
+			int minX = (int)Math.Floor(cx);
+			int minY = (int)Math.Floor(cy);
+			if (minX < 0 || minX >= w || minY < 0 || minY >= h)
+			{
+				return -1;   // a precision edge at the dateline wrap or a pole: nothing sane to read there
+			}
+
+			float midX = (float)(cx - minX);
+			float midY = (float)(cy - minY);
+			int maxX = (minX + 1 >= w) ? 0 : minX + 1;
+			int maxY = Math.Min(minY + 1, h - 1);
+
+			byte b1 = data[minY * w + minX];
+			byte b2 = data[minY * w + maxX];
+			byte b3 = data[maxY * w + minX];
+			byte b4 = data[maxY * w + maxY];
+			if (b1 == b2 && b1 == b3 && b1 == b4)
+			{
+				return b1;
+			}
+
+			double rowA = b1 + (b2 - b1) * midX;
+			double rowB = b3 + (b4 - b3) * midX;
+			double blend = rowA + (rowB - rowA) * midY;
+
+			int best = b1;
+			double bestd = (b1 - blend) * (b1 - blend);
+			double d2 = (b2 - blend) * (b2 - blend);
+			if (d2 < bestd) { best = b2; bestd = d2; }
+			d2 = (b3 - blend) * (b3 - blend);
+			if (d2 < bestd) { best = b3; bestd = d2; }
+			d2 = (b4 - blend) * (b4 - blend);
+			if (d2 < bestd) { best = b4; }
+			return best;
 		}
 
 		// Composite this map once more at w x h into a fresh RenderTexture (the caller releases it). The
@@ -2863,7 +2982,17 @@ namespace SCANsat.SCAN_Map
 		// map for Biome. The shader does the same (_NoData); there is nothing to build for them.
 		private bool gpuNoData()
 		{
-			return (mType == mapType.Altimetry || mType == mapType.Slope) && !pqs || (mType == mapType.Biome && SCANcontroller.controller.GetTextures(body).BiomeTexture == null);
+			if (mType == mapType.Biome)
+			{
+				// Ask whether the body can have a _BiomeMap at all, not whether one has been built yet: reading
+				// the handler's BiomeTexture answered "no data" for a fresh pass whose texture simply had not
+				// been built yet (the first composite builds it), which skipped the pass's build setup entirely -
+				// mapstep already == mapheight - and drew static noise over an unbuilt cache. It also went through
+				// GetTextures, which hands back null with VisibleMapsActive off and threw on that.
+				return !SCANtextures.HasBiomeMapSource(body);
+			}
+
+			return (mType == mapType.Altimetry || mType == mapType.Slope) && !pqs;
 		}
 
 		// One CPU budget per frame shared by every map that is building (the big map, the zoom map and
@@ -2905,12 +3034,15 @@ namespace SCANsat.SCAN_Map
 			}
 
 			// The planet overlay's elevation comes only from the body's prebuilt height grid (the terrain
-			// overlay never samples PQS on its own account).
-			// Biome with a memory-mapped Height map underfills from it alone (the shader's biome branch reads
-			// _HeightMap, never the elevation cache), so there is nothing to sample here: no PQS pass for this
-			// mode at all, and a pan or zoom never stalls on rows that have not been sampled yet.
-			bool wantElev = mType != mapType.Visual && (mType == mapType.Biome && profile.BiomeUnderlay && memoryMappedHeight() == null)
-				&& (!profile.PlanetUV || heightGridPass) && pqs && big_heightmap != null;
+			// overlay never samples PQS on its own account). Every data mode but Visual samples into
+			// big_heightmap - Altimetry and Slope colour straight from it, so confining CPU sampling to Biome's
+			// underlay left those maps with an all-zero cache and nothing but the approximate _HeightMap
+			// underfill beneath them. Biome alone skips sampling when a memory-mapped Height map already
+			// underfills it (the shader's biome branch reads _HeightMap, never the elevation cache), so no pass
+			// for that case stalls on rows that have not been sampled yet.
+			bool wantElev = mType != mapType.Visual && (mType != mapType.Biome || profile.BiomeUnderlay)
+				&& (!profile.PlanetUV || heightGridPass) && pqs && big_heightmap != null
+				&& !(mType == mapType.Biome && memoryMappedHeight() != null);
 
 			if (!wantElev)
 			{
@@ -3214,7 +3346,14 @@ namespace SCANsat.SCAN_Map
 		// A table texture: its texels in rows of the map's width (or height)
 		private static Texture2D coordinateTable(ref Texture2D table, Color[] texels)
 		{
-			int width = texels.Length / 2;
+			// One texel per map column (or row), and as wide as the array: at Length/2 the single logical row split
+			// across both rows of a half-width texture - SetPixels fills row-major, so the shader's coordinate read
+			// (v = 0.25) saw one contiguous half of the longitudes stretched over the whole map, every height sample
+			// came out at a compressed and shifted longitude (the window projection doubled in size and off-origin),
+			// and its v = 0.75 "biome table" read got coordinate data instead. That second row has had no consumer
+			// since the biome-index cache went away - pass 1's .b output is read by nothing now - but it is still
+			// sampled, so it stays defined zeros rather than a fresh texture's undefined contents.
+			int width = texels.Length;
 			if (table == null || table.width != width)
 			{
 				if (table != null) { UnityEngine.Object.Destroy(table); }
@@ -3225,7 +3364,9 @@ namespace SCANsat.SCAN_Map
 				};
 			}
 
-			table.SetPixels(texels);
+			Color[] bothRows = new Color[width * 2];   // row 0: the coordinates; row 1: zeros (see above)
+			texels.CopyTo(bothRows, 0);
+			table.SetPixels(bothRows);
 			table.Apply(false);
 			return table;
 		}

@@ -376,14 +376,24 @@ namespace SCANsat
 		{
 			body = b;
 
-			// Allow cfg definitions for custom planet packs: all paths relative to GameData.
-			node = (node == null) ? FindBodyNode(b) : node;
-
-			if (node.GetValue("name") != b.name)
+			// Allow cfg definitions for custom planet packs: all paths relative to GameData. A body with no
+			// SCANSAT_BODY_TEXTURES node of its own is the ordinary case - every source then falls back to its
+			// ScaledSpace textures - so a missing node leaves the handler empty rather than throwing: this
+			// constructor runs on first ask for any claimed body, and an exception here killed Visual (and the
+			// biome/height paths that go through GetTextures) for every body without a cfg of its own.
+			if (node == null)
 			{
-				throw new FormatException($"Cannot assign {node.GetValue("name")} to CelestialBody {b.name}");
+				node = FindBodyNode(b);
 			}
-			MapTextures(node);
+
+			if (node != null)
+			{
+				if (node.GetValue("name") != b.name)
+				{
+					throw new FormatException($"Cannot assign {node.GetValue("name")} to CelestialBody {b.name}");
+				}
+				MapTextures(node);
+			}
 		}
 
 		/* Resolve texture paths */
@@ -492,7 +502,7 @@ namespace SCANsat
 		{
 			if (scaledTextures[(int)TextureType.Biome] != null)
 			{
-				return scaledTextures[(int)TextureType.Biome];
+				return scaledTextures[(int)TextureType.Biome] != null;
 			}
 
 			BuildBiomeTexture();
@@ -514,6 +524,7 @@ namespace SCANsat
 			bool blitTexture = true;
 			int newMipLevel = -1;   // what scaledTextureMipLevels holds once this call's copy is in place (-1: a ScaledSpace copy, governed by width alone)
 			Texture result;
+			bool ownsSource = false;   // whether `result` is a texture this handler made (a mapped level), safe to destroy once blitted out
 
 			if (memtex != null && !failedTextures.Contains(type))
 			{
@@ -562,20 +573,32 @@ namespace SCANsat
 				loaded.Apply(false, true);   // upload, then drop any CPU-side copy: the mapping stays for the next mip
 
 				result = loaded;
+				ownsSource = true;   // `loaded` is this handler's own texture
 				srcFormat = memtex.Format;
 				newMipLevel = mip;
 			}
 			else if (tex == null && !failedTextures.Contains(type))
 			{
-				// No memory-mapped file - get ScaledSpace material texture instead
-				if (!getScaledSpaceTexture(type, out Texture src) || src == null)
+				// No memory-mapped file - get ScaledSpace material texture instead. Not ready is not failed: an
+				// OnDemand or Parallax body's textures may simply not be paged in yet, and poisoning the slot here
+				// kept Visual dark for the rest of the session after one frame before they were (the old handler
+				// retried every composite). Ask once for the load, then retry on later composites; a type this
+				// body's material does not have at all is dropped quietly - there is nothing to ask for.
+				ScaledSpaceSource state = getScaledSpaceTexture(type, out Texture src);
+				if (state != ScaledSpaceSource.Ready)
 				{
-					failSlot(type, $"has no ScaledSpace {type.ToString().ToLowerInvariant()} texture.");
-					return;   // nothing serves this type at all, or the material only holds a 1x1 OnDemand placeholder
+					if (state == ScaledSpaceSource.NotReady)
+					{
+						RequestPagedScaledSpace();
+					}
+
+					return;
 				}
 
+				result = src;   // the material's own texture: never destroyed here, only blitted out of
+
 				// Material textures are always Texture2D in practice; format lives there rather than on Texture.
-				result = src;
+
 				srcFormat = (src as Texture2D)?.format ?? TextureFormat.ARGB32;
 				getDownscaleSize(src.width, src.height, BytesPerPixel(srcFormat), targetWidth, out width, out height);
 			}
@@ -586,8 +609,6 @@ namespace SCANsat
 
 			try
 			{
-				destroyTexture(tex);
-
 				if (blitTexture)  // Resize the texture by blitting to a downscaled render texture
 				{
 					RenderTextureFormat rtf = GraphicsFormatUtility.GetRenderTextureFormat(GraphicsFormatUtility.GetGraphicsFormat(srcFormat, false));
@@ -601,9 +622,21 @@ namespace SCANsat
 					};
 					rt.Create();
 					Graphics.Blit(result, rt);
-					destroyTexture(result);
+
+					// The blit's output is what gets kept. `result` is either a texture this handler made - a mapped
+					// level whose bytes are now on the GPU, safe to drop once copied out - or the body material's own
+					// ScaledSpace texture, which belongs to KSP/Parallax and must not be destroyed from under them.
+					// Storing `result` instead of `rt` bound a destroyed (fake-null) object as _ScaledColor/_ScaledNormal:
+					// the Visual map's source read as null everywhere and drew nothing at all.
+					if (ownsSource)
+					{
+						destroyTexture(result);
+					}
+
+					result = rt;
 				}
 
+				destroyTexture(tex);   // the copy being replaced, once its replacement exists
 				scaledTextures[slot] = result;
 				scaledTextureFormats[slot] = srcFormat;
 				scaledTextureMipLevels[slot] = newMipLevel;
@@ -654,6 +687,15 @@ namespace SCANsat
 				colorMapTextureName = "_CloudPatternTexture";
 				gasRampTextureName = "_CloudColorMap";
 			}
+			else if (shaderName.Contains("ParallaxScaled") || shaderName.Contains("HapkeScaled"))
+			{
+				// Parallax unloads an off-screen body's textures as soon as it looks away from them, and its own
+				// scaled material is what carries the maps: ask for them back (the shared tail below then finds
+				// _BumpMap/_NormalMap on it). Until the first load succeeds this runs per composite, exactly as
+				// getVisualSource did before the handler took over ScaledSpace loading.
+				SCANparallaxContinued.LoadParallax(body, ref material);
+				colorMapTextureName = "_ColorMap";
+			}
 			else if (material.HasProperty("_ColorMap"))
 			{
 				colorMapTextureName = "_ColorMap";
@@ -672,14 +714,14 @@ namespace SCANsat
 				normalMapTextureName = "_NormalMap";
 			}
 		}
-		internal bool getScaledSpaceTexture(TextureType type, out Texture tex)
+		private ScaledSpaceSource getScaledSpaceTexture(TextureType type, out Texture tex)
 		{
 			tex = null;
 			GetVisualMapTexturesForBody(out Material material, out string gasRampTextureName, out string colorMapTextureName, out string normalMapTextureName);
 
 			if (material == null)
 			{
-				return false;
+				return ScaledSpaceSource.NotReady;   // no scaled mesh or material yet: the scene may still bring one
 			}
 
 			bool valid_map = false;
@@ -688,33 +730,57 @@ namespace SCANsat
 				tex = material.GetTexture(colorMapTextureName);
 				valid_map = true;
 			}
-
-			if (normalMapTextureName != null && type == TextureType.Normal)
+			else if (normalMapTextureName != null && type == TextureType.Normal)
 			{
 				tex = material.GetTexture(normalMapTextureName);
 				valid_map = true;
 			}
-
-			// Non-null only for a gas giant, whose "colour map" is a cloud pattern (see
-			// GetVisualMapTexturesForBody): the gradient the composite looks that pattern up in.
-			if (gasRampTextureName != null && type == TextureType.CloudPattern)
+			else if (gasRampTextureName != null && type == TextureType.CloudPattern)
 			{
-				tex = material.GetTexture(gasRampTextureName);
+				tex = material.GetTexture(gasRampTextureName);   // gas giants: the gradient ramp stands in for the cloud pattern slot
 				valid_map = true;
 			}
 
-			if (valid_map)
+			if (!valid_map)
 			{
-				// The property existing says nothing about the texture being loaded: an OnDemand body whose
-				// ScaledSpace has not been paged in (or already unloaded again) reads null or a 1x1 placeholder.
-				return tex != null && tex.width > 1 && tex.height > 1;
+				return ScaledSpaceSource.Absent;   // this body's material has no such texture type at all - permanent, and quiet about it
 			}
 
-			return false;
+			// A null or 1x1 is the OnDemand placeholder, not a texture: NotReady, so the caller can ask for the
+			// load once and retry on later composites rather than losing the slot for good.
+			if (tex == null || tex.width <= 1 || tex.height <= 1)
+			{
+				return ScaledSpaceSource.NotReady;
+			}
+
+			return ScaledSpaceSource.Ready;
+		}
+
+		// What asking this body's ScaledSpace material for one texture type can answer. Ready hands back a usable
+		// texture; NotReady means the slot exists but is empty or still a 1x1 OnDemand placeholder - ask again on
+		// a later composite, after RequestPagedScaledSpace has asked for the load; Absent means this body's material
+		// has no such texture at all (a non-gas giant has no cloud pattern), which is permanent and quiet.
+		private enum ScaledSpaceSource { Ready, NotReady, Absent }
+		// Whether this handler has already asked whatever pages ScaledSpace textures in to load this body's. The
+		// ask logs and cancels a pending unload, so it is once per release - ReleaseVisual and ReleaseAll clear the
+		// flag, and a map reopened after its copies were dropped can ask again. Retrying the read itself stays cheap
+		// (a material property check per composite); only this request is one-shot. Parallax bodies are asked for
+		// inside GetVisualMapTexturesForBody instead - LoadParallax hands back the material that carries their maps.
+		private bool pagingRequested;
+
+		private void RequestPagedScaledSpace()
+		{
+			if (pagingRequested || body == null)
+			{
+				return;
+			}
+
+			pagingRequested = true;
+			SCANkopernicus.LoadOnDemand(body);   // a no-op unless the scaled body carries an OnDemand component
 		}
 
 		/// <summary>A RenderTexture downscale loses its contents on a graphics device reset; rebuild it then.</summary>
-		private void resetIfDeviceLost(TextureType type)
+		void resetIfDeviceLost(TextureType type)
 		{
 			int i = (int)type;
 			Texture tex = scaledTextures[i];
@@ -780,12 +846,15 @@ namespace SCANsat
 			haveWidth = 0;
 			haveMin = haveRange = 0f;
 
+			pagingRequested = false;
+
 			failedTextures.Clear();
 		}
 
 		// Release the visual, normal, emissivity and cloud maps
 		public void ReleaseVisual()
 		{
+			pagingRequested = false;   // a map reopened after this drop may need the paging ask again
 			TextureType[] types = { TextureType.Color, TextureType.Normal, TextureType.CloudPattern, TextureType.Emissive };
 			foreach (TextureType type in types)
 			{
@@ -976,7 +1045,6 @@ namespace SCANsat
 			}
 
 			double radius = controller.radius;
-			float invRange = 65535f / pqsRange;
 			int rowStride = pqsWidth;
 
 			while (pqsRow < pqsHeight)
@@ -1005,7 +1073,9 @@ namespace SCANsat
 						return;
 					}
 
-					pqsElevationSamples[pqsRow * rowStride + pqsCol] = (ushort)(Mathf.Clamp01((elev - pqsMin) / pqsRange) * invRange + 0.5f);
+					// Normalised 0..1 over one terrain span, as a shipped Height DDS is: the shader decodes _TerrainMin + v * _TerrainRange.
+					// (Dividing by the range twice here - once in the fraction, once in the scale - collapsed every sample onto the span's minimum.)
+					pqsElevationSamples[pqsRow * rowStride + pqsCol] = (ushort)(Mathf.Clamp01((elev - pqsMin) / pqsRange) * 65535f + 0.5f);
 
 					// Budget check every 256 columns, and never before a chunk is done: one wide row splits across
 					// pumps rather than making a long frame of itself.
@@ -1084,6 +1154,59 @@ namespace SCANsat
 				{
 					SCANcontroller.controller.unloadPQS(body);   // the Data claim RequestPqsElevation took; refcounted, so an open map's own claim stands
 				}
+			}
+		}
+
+		// Whether this body can have the _BiomeMap GPU texture at all - BuildBiomeTexture's acceptance, answerable
+		// without building it. gpuNoData asks per reset and per composite: reading the handler's BiomeTexture there
+		// both threw through GetTextures' null (VisibleMapsActive off) and answered "no data" for a fresh pass whose
+		// texture simply had not been built yet, which skipped that pass's build setup entirely.
+		internal static bool HasBiomeMapSource(CelestialBody b)
+		{
+			if (b == null || mapData == null || !SystemInfo.SupportsTextureFormat(TextureFormat.R8))
+			{
+				return false;
+			}
+
+			CBAttributeMapSO map = b.BiomeMap;
+			return map != null && map.GetType().FullName == "Kopernicus.Components.KopernicusCBAttributeMapSO"
+				&& map.Attributes != null && map.Attributes.Length <= 256;
+		}
+
+		/// <summary>The biome grid's raw CPU bytes - the same single-byte-per-cell layout _BiomeMap is copied from,
+		/// column 0 at 90 E with longitude decreasing westward and row 0 the south pole - for BiomesInView's scan of
+		/// the map's own pixels. False when the body has no such grid (see HasBiomeMapSource) or its shape is not a
+		/// plain one-byte-per-cell one.</summary>
+		internal static bool TryGetBiomeGrid(CelestialBody b, out byte[] data, out int width, out int height)
+		{
+			data = null;
+			width = 0;
+			height = 0;
+
+			if (!HasBiomeMapSource(b))
+			{
+				return false;
+			}
+
+			CBAttributeMapSO map = b.BiomeMap;
+			try
+			{
+				byte[] bytes = mapData.GetValue(map) as byte[];
+				int w = (int)mapWidth.GetValue(map), h = (int)mapHeight.GetValue(map);
+				if (bytes == null || w <= 0 || h <= 0 || (int)mapBpp.GetValue(map) != 1 || (int)mapRowWidth.GetValue(map) != w || bytes.Length < w * h)
+				{
+					return false;
+				}
+
+				data = bytes;
+				width = w;
+				height = h;
+				return true;
+			}
+			catch (Exception e)
+			{
+				Log.Exception(e);   // a pack that changed its map layout: quiet for the legend, loud in the log
+				return false;
 			}
 		}
 
