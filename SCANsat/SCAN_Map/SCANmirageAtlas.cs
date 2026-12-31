@@ -299,7 +299,7 @@ namespace SCANsat.SCAN_Map
 					return false;
 				}
 
-				plan(layers, neededLevel(targetWidth, layers), window, false, out int wholeLevel, out int detailLevel, out HashSet<int> detailTiles);
+				plan(layers, neededLevel(targetWidth, layers.primary), window, false, out int wholeLevel, out int detailLevel, out HashSet<int> detailTiles);
 				bindLayers(m, body, layers, false, wholeLevel, detailLevel, detailTiles, window, wait, out loading, out SCANmirageAtlas whole, out SCANmirageAtlas detail);
 
 				// Determine if normal textures are applied
@@ -405,6 +405,7 @@ namespace SCANsat.SCAN_Map
 		// read the level the CPU samples) - false when the plan falls short of it.
 		static bool plan(Layers layers, int needed, Window window, bool exact, out int wholeLevel, out int detailLevel, out HashSet<int> detailTiles)
 		{
+			needed = Math.Min(needed, layers.primary.maxLevel);  // Safety to avoid pulling from nonexistent levels
 			wholeLevel = Math.Min(needed, wholeBodyLevel(layers));
 			detailLevel = -1;
 			detailTiles = null;
@@ -773,13 +774,11 @@ namespace SCANsat.SCAN_Map
 
 		// The coarsest level whose texels are no larger than a map pixel - a face spans 90 degrees in 2^level
 		// tiles - within the archive's depth
-		static int neededLevel(int targetWidth, Layers layers)
+		static int neededLevel(int targetWidth, Layer layer)
 		{
 			// Level is either 0 or set to where one map pixel is at least 2 texels
-			int level = Math.Max(targetWidth / (layers.primary.tileSize - 2 * layers.primary.border) + 2, 0);
-			int max_level = SystemInfo.maxTextureSize <= 0 ? 0 : (int)Math.Log(SystemInfo.maxTextureSize / 6, 2);
-
-			return Math.Min(level, max_level);
+			int level = Math.Max((3 * targetWidth) / (2 * layer.tileSize) + 1, 0);
+			return Math.Min(level, layer.maxLevel);
 		}
 
 		// The deepest level the whole body fits the budget at

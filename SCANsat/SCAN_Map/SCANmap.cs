@@ -3575,8 +3575,7 @@ namespace SCANsat.SCAN_Map
 				if (!passComplete)
 				{
 					passComplete = true;
-					SCANUtil.SCANlog("[{0}] {1} map not rendered: composite shader unavailable{2}", body.bodyName, mType,
-						mType == mapType.Visual && !SCAN_Settings_Config.Instance.VisibleMapsActive ? " (or Visual maps disabled)" : "");
+					SCANUtil.SCANlog($"[{body.bodyName}] {mType} map not rendered: composite shader unavailable" + (mType == mapType.Visual && !SCAN_Settings_Config.Instance.VisibleMapsActive ? " (or Visual maps disabled)" : ""));
 				}
 
 				return;
@@ -3598,7 +3597,7 @@ namespace SCANsat.SCAN_Map
 				if (!built && heightPreviewComposite && !diagPreviewShown)
 				{
 					diagPreviewShown = true;
-					SCANUtil.SCANlog("[TEMP heightmap] [{0}] {1}: auto-range pre-pass sampling - compositing full-frame _HeightMap underfill previews instead of holding the last pass on screen", body.bodyName, mType);
+					SCANUtil.SCANlog($"[TEMP heightmap] [{body.bodyName}] {mType}: auto-range pre-pass sampling - compositing full-frame _HeightMap underfill previews instead of holding the last pass on screen");
 				}
 
 				if (!built && !heightPreviewComposite)
@@ -3623,13 +3622,11 @@ namespace SCANsat.SCAN_Map
 			if (gpuRecolorSweep)
 			{
 				gpuRecolorSweep = false;
-				SCANUtil.SCANlog("[{0}] {1} GPU recolour pass {2}x{3}: no re-sample, sweep {4:F2} s", body.bodyName, mType, mapwidth, mapheight, Time.realtimeSinceStartup - sweepStart);
+				SCANUtil.SCANlog($"[{body.bodyName}] {mType} GPU recolour pass {mapwidth}x{mapheight}: no re-sample, sweep {Time.realtimeSinceStartup - sweepStart:F2} s");
 			}
 			else if (passBuildStart >= 0f)
 			{
-				SCANUtil.SCANlog("[{0}] {1} GPU pass {2}x{3}: build {4} frames / {5:F0} ms ({6} height samples{11}), pass total {7:F2} s, longest build {8:F1} ms, longest composite {9:F1} ms",
-					body.bodyName, mType, mapwidth, mapheight, passBuildFrames, passBuildMs, passHeightSamples, Time.realtimeSinceStartup - passBuildStart,
-					passSlowestBuildMs, passSlowestCompositeMs, gpuHeights == GpuHeights.Done ? " from the GPU" : "");
+				SCANUtil.SCANlog($"[{body.bodyName}] {mType} GPU pass {mapwidth}x{mapheight}: build {passBuildFrames} frames / {passBuildMs:F0} ms ({passHeightSamples} height samples{(gpuHeights == GpuHeights.Done ? " from the GPU" : "")}), pass total {Time.realtimeSinceStartup - passBuildStart:F2} s, longest build {passSlowestBuildMs:F1} ms, longest composite {passSlowestCompositeMs:F1} ms" + (gpuHeights == GpuHeights.Done ? " from the GPU" : ""));
 				passBuildStart = -1f;   // one line per pass
 			}
 		}

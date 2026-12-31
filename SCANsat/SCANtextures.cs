@@ -327,11 +327,6 @@ namespace SCANsat
 			return msize < MipBytes(memtex, 0);
 		}
 
-		private static bool downscaleSize(Texture2D tex, int targetWidth, out int w, out int h)
-		{
-			return getDownscaleSize(tex.width, tex.height, BytesPerPixel(tex.format), targetWidth, out w, out h) > 0;
-		}
-
 		private static long getDownscaleSize(int width, int height, int bpp, int targetWidth, out int w, out int h)
 		{
 			w = Mathf.Min(width, Mathf.NextPowerOfTwo(Mathf.Max(1, targetWidth) * 2));
@@ -376,15 +371,7 @@ namespace SCANsat
 		{
 			body = b;
 
-			// Allow cfg definitions for custom planet packs: all paths relative to GameData. A body with no
-			// SCANSAT_BODY_TEXTURES node of its own is the ordinary case - every source then falls back to its
-			// ScaledSpace textures - so a missing node leaves the handler empty rather than throwing: this
-			// constructor runs on first ask for any claimed body, and an exception here killed Visual (and the
-			// biome/height paths that go through GetTextures) for every body without a cfg of its own.
-			if (node == null)
-			{
-				node = FindBodyNode(b);
-			}
+			if (node == null) { node = FindBodyNode(b); }  // Try to find the node if not provided
 
 			if (node != null)
 			{
@@ -502,7 +489,7 @@ namespace SCANsat
 		{
 			if (scaledTextures[(int)TextureType.Biome] != null)
 			{
-				return scaledTextures[(int)TextureType.Biome] != null;
+				return true;
 			}
 
 			BuildBiomeTexture();
@@ -513,6 +500,8 @@ namespace SCANsat
 		private void LoadMip(TextureType type, int targetWidth)
 		{
 			int slot = (int)type;
+			if (failedTextures.Contains(type)) { return; }
+
 			CPUTexture2D memtex = memoryMappedTextures[slot];
 			Texture tex = scaledTextures[slot];
 			TextureFormat srcFormat = TextureFormat.ARGB32;
@@ -526,7 +515,7 @@ namespace SCANsat
 			Texture result;
 			bool ownsSource = false;   // whether `result` is a texture this handler made (a mapped level), safe to destroy once blitted out
 
-			if (memtex != null && !failedTextures.Contains(type))
+			if (memtex != null)
 			{
 				// Aim for ~ two texels per map pixel if possible - bilinear at 1:1 looks soft. Settle for a coarser
 				// level than that only when this one costs more than TextureBudget (the zoom map at high magnification
@@ -577,7 +566,7 @@ namespace SCANsat
 				srcFormat = memtex.Format;
 				newMipLevel = mip;
 			}
-			else if (tex == null && !failedTextures.Contains(type))
+			else
 			{
 				// No memory-mapped file - get ScaledSpace material texture instead. Not ready is not failed: an
 				// OnDemand or Parallax body's textures may simply not be paged in yet, and poisoning the slot here
@@ -597,22 +586,20 @@ namespace SCANsat
 
 				result = src;   // the material's own texture: never destroyed here, only blitted out of
 
-				// Material textures are always Texture2D in practice; format lives there rather than on Texture.
-
 				srcFormat = (src as Texture2D)?.format ?? TextureFormat.ARGB32;
 				getDownscaleSize(src.width, src.height, BytesPerPixel(srcFormat), targetWidth, out width, out height);
-			}
-			else
-			{
-				return;   // already holding a ScaledSpace copy, and its width is governed by targetWidth alone
+
+				if (tex != null && width <= tex.width)
+				{
+					return;   // already holding this mip or a larger one, at this width or wider
+				}
 			}
 
 			try
 			{
 				if (blitTexture)  // Resize the texture by blitting to a downscaled render texture
 				{
-					RenderTextureFormat rtf = GraphicsFormatUtility.GetRenderTextureFormat(GraphicsFormatUtility.GetGraphicsFormat(srcFormat, false));
-					RenderTexture rt = new RenderTexture(width, height, 0, rtf)
+					RenderTexture rt = new RenderTexture(width, height, 0, RenderTextureFormat.ARGB32)
 					{
 						name = $"SCANsat {body.name} {type.ToString().ToLowerInvariant()} downscale",
 						wrapModeU = TextureWrapMode.Repeat,
@@ -623,12 +610,7 @@ namespace SCANsat
 					rt.Create();
 					Graphics.Blit(result, rt);
 
-					// The blit's output is what gets kept. `result` is either a texture this handler made - a mapped
-					// level whose bytes are now on the GPU, safe to drop once copied out - or the body material's own
-					// ScaledSpace texture, which belongs to KSP/Parallax and must not be destroyed from under them.
-					// Storing `result` instead of `rt` bound a destroyed (fake-null) object as _ScaledColor/_ScaledNormal:
-					// the Visual map's source read as null everywhere and drew nothing at all.
-					if (ownsSource)
+					if (ownsSource)  // Don't destroy ScaledSpace textures
 					{
 						destroyTexture(result);
 					}
@@ -686,15 +668,6 @@ namespace SCANsat
 			{
 				colorMapTextureName = "_CloudPatternTexture";
 				gasRampTextureName = "_CloudColorMap";
-			}
-			else if (shaderName.Contains("ParallaxScaled") || shaderName.Contains("HapkeScaled"))
-			{
-				// Parallax unloads an off-screen body's textures as soon as it looks away from them, and its own
-				// scaled material is what carries the maps: ask for them back (the shared tail below then finds
-				// _BumpMap/_NormalMap on it). Until the first load succeeds this runs per composite, exactly as
-				// getVisualSource did before the handler took over ScaledSpace loading.
-				SCANparallaxContinued.LoadParallax(body, ref material);
-				colorMapTextureName = "_ColorMap";
 			}
 			else if (material.HasProperty("_ColorMap"))
 			{
@@ -829,6 +802,10 @@ namespace SCANsat
 				scaledTextureMipLevels[i] = -1;
 			}
 
+			if (pagingRequested)  // If we loaded the OnDemand scaled body textures, unload them on release
+			{
+				SCANkopernicus.UnloadOnDemand(body);
+			}
 			retainedHeightGrid = null;   // the grid goes with the handler that published it (see PublishCpuElevation)
 
 			// The CPU-sampled PQS elevation map and any build in flight go with the session too. Its PQS claim,
